@@ -3167,6 +3167,76 @@ _blend_default: float = 1.0          # config: scale for speakers with no overri
 # perfect pronunciation at partial blend and regain the base model's prosody.
 _blend_per_speaker: dict[int, float] = {}
 
+# Exact blending. Shifting weights by +/- delta again and again leaves a little
+# rounding error behind each time (bf16/fp16 weights), and over a long session
+# with many speaker switches it piles up. Exact mode keeps an untouched copy of
+# the patched layers in SYSTEM RAM (not VRAM; roughly 3-4 GB) and rebuilds
+# each layer from it on every switch, so nothing accumulates. VRAM use is
+# unchanged: the copy goes to the GPU in small row-chunks.
+#   MOSS_BLEND_EXACT=1  always   0  never   unset  only when there's RAM to spare
+BLEND_EXACT_ENV = os.environ.get("MOSS_BLEND_EXACT", "").strip()
+BLEND_EXACT_SPARE_BYTES = 4 * 2**30   # auto mode: RAM that must stay free after the copy
+_blend_base: Optional[dict] = None    # adapter layer name -> CPU copy of its weight
+_blend_base_scale: float = 1.0        # the blend that copy was taken at
+_blend_exact_mode: Optional[bool] = None   # decided once per loaded model
+
+
+def _available_ram_bytes() -> Optional[int]:
+    """Free system RAM, respecting a container memory limit. None if unknown."""
+    avail = None
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    avail = int(line.split()[1]) * 1024
+                    break
+    except (OSError, ValueError):
+        pass
+    try:   # cgroup v2 (Docker): the container's own limit can be far below the host's RAM
+        mx = Path("/sys/fs/cgroup/memory.max").read_text().strip()
+        if mx != "max":
+            left = int(mx) - int(Path("/sys/fs/cgroup/memory.current").read_text())
+            avail = left if avail is None else min(avail, left)
+    except (OSError, ValueError):
+        pass
+    return avail
+
+
+def _blend_exact_base(resolved: dict) -> Optional[dict]:
+    """The clean CPU copy of the patched layers, made on first use; None when
+    exact mode is off. CALLER HOLDS _lock."""
+    global _blend_base, _blend_base_scale, _blend_exact_mode
+    if _blend_exact_mode is False:
+        return None
+    if _blend_base is not None:
+        return _blend_base
+    weights = [m.weight for m in resolved.values()]
+    need = sum(w.numel() * w.element_size() for w in weights)
+    need_gb = need / 2**30
+    if BLEND_EXACT_ENV == "0":
+        _blend_exact_mode = False
+        print("[blend] exact mode off (MOSS_BLEND_EXACT=0)", flush=True)
+        return None
+    if BLEND_EXACT_ENV != "1":
+        if all(w.dtype == torch.float32 for w in weights):
+            _blend_exact_mode = False   # fp32 rounding is too small to matter
+            print("[blend] weights are fp32; exact mode not needed", flush=True)
+            return None
+        avail = _available_ram_bytes()
+        if avail is None or avail - need < BLEND_EXACT_SPARE_BYTES:
+            _blend_exact_mode = False
+            free = "unknown" if avail is None else f"{avail / 2**30:.1f} GB"
+            print(f"[blend] exact mode off: needs {need_gb:.1f} GB RAM, {free} free "
+                  f"(set MOSS_BLEND_EXACT=1 to force)", flush=True)
+            return None
+    t0 = time.time()
+    _blend_base = {n: m.weight.detach().to("cpu", copy=True) for n, m in resolved.items()}
+    _blend_base_scale = _blend_scale
+    _blend_exact_mode = True
+    print(f"[blend] exact mode on: clean copy of {len(_blend_base)} layers in system RAM "
+          f"({need_gb:.1f} GB, {time.time() - t0:.1f}s)", flush=True)
+    return _blend_base
+
 
 def _blend_desired(speaker_id: int) -> float:
     return _blend_per_speaker.get(speaker_id, _blend_default)
@@ -3289,6 +3359,13 @@ def _blend_shift_locked(target: float) -> int:
                                        f"{(B.shape[0], A.shape[1])}")
 
     t0 = time.time()
+    base = _blend_exact_base(resolved)
+    if base is not None:
+        _blend_rebuild(resolved, factors, base, target)
+        _blend_scale = target
+        print(f"[blend] weights now at {_blend_scale:g}x voice patch, exact "
+              f"({len(factors)} layers, {time.time() - t0:.1f}s)", flush=True)
+        return len(factors)
     # Everything needed to undo a chunk without re-deriving anything —
     # (weight_tensor, A_on_device, B_full, row_start, row_end) for every
     # chunk actually applied so far in this call.
@@ -3348,6 +3425,50 @@ def _blend_shift_locked(target: float) -> int:
     print(f"[blend] weights now at {_blend_scale:g}x voice patch "
           f"({len(factors)} layers, {time.time() - t0:.1f}s)", flush=True)
     return len(factors)
+
+
+def _blend_rebuild(resolved: dict, factors: dict, base: dict, target: float) -> None:
+    """Exact mode: set every patched layer to clean copy + (target - copy's
+    blend) * delta, in row-chunks. On failure, the chunks already changed are
+    rebuilt at the current blend, so the weights are never left half-way."""
+    done: list[tuple] = []
+
+    def set_chunk(name, w, A_dev, start, end, scale):
+        B = factors[name][1]
+        attempt = 0
+        while True:
+            try:
+                delta = (B[start:end].to(w.device) @ A_dev) * (_blend_scaling * (scale - _blend_base_scale))
+                fresh = base[name][start:end].to(w.device, torch.float32) + delta
+                w[start:end].copy_(fresh.to(w.dtype))
+                return
+            except torch.cuda.OutOfMemoryError:
+                attempt += 1
+                if attempt >= _BLEND_RETRIES:
+                    raise
+                torch.cuda.empty_cache()
+                time.sleep(0.05)
+
+    with torch.no_grad():
+        try:
+            for name, (A, B) in factors.items():
+                w = resolved[name].weight
+                A_dev = A.to(w.device)
+                for start in range(0, B.shape[0], _BLEND_CHUNK_ROWS):
+                    end = min(start + _BLEND_CHUNK_ROWS, B.shape[0])
+                    set_chunk(name, w, A_dev, start, end, target)
+                    done.append((name, w, A_dev, start, end))
+        except Exception:
+            for name, w, A_dev, start, end in reversed(done):
+                try:
+                    set_chunk(name, w, A_dev, start, end, _blend_scale)
+                except torch.cuda.OutOfMemoryError:
+                    print("[blend] CRITICAL: rollback could not complete — "
+                          "live weights may be partially blended. Restart "
+                          "the server or free up GPU memory before relying "
+                          "on further generations.", flush=True)
+                    raise
+            raise
 
 
 def _blend_sync_for_speaker(speaker_id: int) -> None:
@@ -3894,9 +4015,13 @@ def _reload_worker(preset: str) -> None:
     global _runner
     try:
         # Take the synthesis lock so no request runs mid-swap, then free the old model.
+        global _blend_base, _blend_exact_mode
         with _lock:
             old, _runner = _runner, None
             del old
+            # the clean copy belongs to the old model: drop it (frees its RAM)
+            # and take a fresh one for the new model on its first switch
+            _blend_base, _blend_exact_mode = None, None
             _recover_gpu()
         build_runner(preset)             # sets _runner + _active_preset, warms up
         global _blend_scale
