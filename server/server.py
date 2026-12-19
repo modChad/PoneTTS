@@ -53,6 +53,14 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+# Let fp32 matrix maths use the GPU's faster TF32 mode (PyTorch's own start-up
+# warning asks for this). No effect on the fp16 parts of the model.
+# MOSS_MATMUL_PRECISION=highest restores PyTorch's default.
+try:
+    torch.set_float32_matmul_precision(os.environ.get("MOSS_MATMUL_PRECISION", "").strip() or "high")
+except Exception as _exc:  # noqa: BLE001
+    print(f"[server] WARNING: could not set matmul precision: {_exc}", flush=True)
+
 # imported from the bundle (added to sys.path above)
 from portable_tts_runtime import OptimizedTTSConfig, OptimizedTTSRunner  # noqa: E402
 
