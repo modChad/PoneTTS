@@ -1730,6 +1730,7 @@ def _synth_once(text: str, req: TTSRequest, mnt: int, temp: float,
                 audio_repetition_penalty=req.audio_repetition_penalty,
                 style_emotion_id=emo_id,
                 style_energy=energy,
+                **_synth_extra,
             )
             audio = result["audio"]
             _stat("gens")
@@ -3194,6 +3195,36 @@ def _resolve_vocoder(requested: str) -> str:
     return requested
 
 
+# MOSS_N_VQ: how many of the model's 32 audio-code layers to generate per step.
+# Fewer is faster (roughly in proportion) but lower audio quality. Unset = the
+# model's own default. Passed to the warm-up too, so what is compiled at start
+# matches what requests use.
+_synth_extra: dict = {}
+
+
+def _set_synth_extra(runner) -> None:
+    global _synth_extra
+    _synth_extra = {}
+    raw = os.environ.get("MOSS_N_VQ", "").strip()
+    if not raw:
+        return
+    try:
+        n = int(raw)
+    except ValueError:
+        print(f"[server] WARNING: MOSS_N_VQ={raw!r} is not a number; ignored", flush=True)
+        return
+    if not 1 <= n <= 32:
+        print(f"[server] WARNING: MOSS_N_VQ must be 1-32; ignored {n}", flush=True)
+        return
+    import inspect
+    if "n_vq_for_inference" not in inspect.signature(runner.synthesize).parameters:
+        print("[server] WARNING: this model bundle has no n_vq_for_inference option; MOSS_N_VQ ignored",
+              flush=True)
+        return
+    _synth_extra = {"n_vq_for_inference": n}
+    print(f"[server] generating {n} of 32 audio-code layers (MOSS_N_VQ)", flush=True)
+
+
 def build_runner(preset: str, max_new_tokens: Optional[int] = None) -> None:
     global _runner, _default_max_new_tokens, _active_preset
     preset = preset if preset in PRESETS else DEFAULT_PRESET
@@ -3203,21 +3234,30 @@ def build_runner(preset: str, max_new_tokens: Optional[int] = None) -> None:
     _default_max_new_tokens = max_new_tokens or cfg_p["tokens"]
     print(f"[server] loading PoneTTS (preset={preset}, first call compiles ~1-2 min)...", flush=True)
     quant = os.environ.get("MOSS_QUANT", cfg_p.get("quant", "none"))
+    # Speed experiments (defaults unchanged when unset):
+    #   MOSS_OPT_MODE      sampler mode instead of the preset's, e.g. the bundle's own
+    #                      default "static-local-cache-triton-compile-cudagraph"
+    #   MOSS_COMPILE_MODE  torch.compile mode for the sampler, e.g. "default" on a
+    #                      2-core machine where max-autotune warm-up takes 25+ min
+    opt_mode = os.environ.get("MOSS_OPT_MODE", "").strip() or cfg_p["opt"]
+    compile_mode = os.environ.get("MOSS_COMPILE_MODE", "").strip() or cfg_p["compile"]
     cfg = OptimizedTTSConfig(
         decoder_runtime=decoder_runtime,
-        torch_opt_mode=cfg_p["opt"],
-        compile_mode=os.environ.get("MOSS_COMPILE_MODE") or cfg_p["compile"],   # e.g. "default" on a 2-core Colab, where max-autotune warm-up takes 25+ min
+        torch_opt_mode=opt_mode,
+        compile_mode=compile_mode,   # e.g. "default" on a 2-core Colab, where max-autotune warm-up takes 25+ min
         tts_quantization=quant,
     )
-    print(f"[server] vocoder={decoder_runtime} opt={cfg_p['opt']} quant={quant} "
+    print(f"[server] vocoder={decoder_runtime} opt={opt_mode} compile={compile_mode} quant={quant} "
           f"max_new_tokens={_default_max_new_tokens}", flush=True)
     runner = OptimizedTTSRunner(cfg)
+    _set_synth_extra(runner)
     # warm up so the first real request is fast. Published as _runner only
     # after this succeeds, so a failed load never leaves a half-working model.
     print("[server] warming up...", flush=True)
     with _lock:
         runner.synthesize(text="Warm up.", speaker_id=31, max_new_tokens=_default_max_new_tokens,
-                          style_emotion_id=DEFAULT_EMOTION_ID, style_energy=DEFAULT_ENERGY)
+                          style_emotion_id=DEFAULT_EMOTION_ID, style_energy=DEFAULT_ENERGY,
+                          **_synth_extra)
         _runner = runner
     if _RESPELL_AVAILABLE and FIX_PRON_DEFAULT:
         # preload whisper (CPU) in the background so the first verified line is fast
