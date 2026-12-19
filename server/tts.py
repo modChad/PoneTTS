@@ -8,7 +8,7 @@ Usage:
     ./tts.py status     # is it running? health + GPU memory
     ./tts.py clear      # kill the server AND free the GPU (same as stop, explicit)
     ./tts.py logs       # tail the server log
-    ./tts.py preset X   # set performance preset: quality | balanced | low_vram
+    ./tts.py preset X   # set performance preset: quality | balanced | low_vram | potato
     ./tts.py blend            # show voice-patch blend (default + per-speaker)
     ./tts.py blend 0.6        # default strength 0..1 (0 = original voices, 1 = full patch)
     ./tts.py blend rainbow 0.5   # per-speaker override (name or id; -1 clears it)
@@ -41,11 +41,12 @@ SERVICE = "moss-tts.service"
 
 
 def _preset() -> str:
-    """Chosen performance/VRAM preset: env > preset.conf > 'quality'."""
-    val = os.environ.get("MOSS_PERF_PRESET", "").strip()
-    if not val and PRESET_FILE.exists():
-        val = PRESET_FILE.read_text(encoding="utf-8").strip()
-    return val if val in PRESETS else "quality"
+    """Preset the server will start with: preset.conf > env > 'balanced'
+    (same order and default as server.py, which makes the actual choice)."""
+    val = PRESET_FILE.read_text(encoding="utf-8").strip() if PRESET_FILE.exists() else ""
+    if val not in PRESETS:
+        val = os.environ.get("MOSS_PERF_PRESET", "").strip()
+    return val if val in PRESETS else "balanced"
 
 
 # --- helpers ---------------------------------------------------------------
@@ -65,7 +66,7 @@ def _svc(*args: str) -> None:
 def _server_pids() -> list[int]:
     """All PIDs running our server.py (robust even if the pidfile is stale)."""
     out = subprocess.run(
-        ["pgrep", "-f", "moss-tts/server.py"],
+        ["pgrep", "-f", str(HERE / "server.py")],
         capture_output=True, text=True,
     ).stdout
     return [int(p) for p in out.split() if p.isdigit()]
@@ -148,7 +149,9 @@ def start() -> None:
         with open(LOG, "wb") as logf:
             # setsid => own session so it survives this script exiting
             subprocess.Popen(
-                [str(LAUNCHER), "--host", HOST, "--port", str(PORT), "--preset", preset],
+                # no --preset: the server reads preset.conf itself, so the
+                # web page's choice isn't overridden on every start
+                [str(LAUNCHER), "--host", HOST, "--port", str(PORT)],
                 stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                 start_new_session=True, cwd=str(HERE),
             )
@@ -281,8 +284,11 @@ def blend() -> None:
                 return
             body = {"scale": scale, "speaker_id": match[0]["id"]}
             print(f"-> {match[0]['name']} (id {match[0]['id']})")
+        headers = {"Content-Type": "application/json"}
+        if os.environ.get("MOSS_ADMIN_KEY"):
+            headers["X-Admin-Key"] = os.environ["MOSS_ADMIN_KEY"].strip()
         req = urllib.request.Request(f"{URL}/voice_blend", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"})
+                                     headers=headers)
         with urllib.request.urlopen(req, timeout=120) as r:
             _print_blend(json.load(r), speakers)
         print("saved; per-speaker blends apply live as each character speaks.")

@@ -235,6 +235,24 @@ def _expand_number(m: re.Match) -> str:
     return w if w is not None else whole
 
 
+# "$5", "$1,000", "$1.50", "$0.99". Thousands commas only in groups of three,
+# so the comma in "$5, then" is left alone.
+_DOLLAR_RE = re.compile(r"\$\s?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?(?!\d)")
+
+
+def _expand_dollars(m: re.Match) -> str:
+    dollars = int(m.group(1).replace(",", ""))
+    cents = int((m.group(2) or "0").ljust(2, "0"))      # ".5" = 50 cents
+    d_words = _int_to_words(dollars)
+    if d_words is None:
+        return m.group(0)
+    d_part = f"{d_words} dollar{'' if dollars == 1 else 's'}"
+    if not cents:
+        return d_part
+    c_part = f"{_int_to_words(cents)} cent{'' if cents == 1 else 's'}"
+    return c_part if dollars == 0 else f"{d_part} and {c_part}"
+
+
 def load_pronunciations() -> dict[str, str]:
     """Parse pronunciations.txt: `word = respelling`, one per line, # comments."""
     mapping: dict[str, str] = {}
@@ -728,7 +746,7 @@ def normalize_text(text: str, expand_numbers: bool = True, auto_respell: bool = 
     t = re.sub(r"\s+-\s+", "—", t)                  # spaced hyphen pause -> pause mark
 
     if expand_numbers:
-        t = re.sub(r"\$\s?(\d[\d,]*)", lambda m: _int_to_words(int(m.group(1).replace(",", ""))) + " dollars", t)
+        t = _DOLLAR_RE.sub(_expand_dollars, t)
         t = t.replace(",", "\0")                    # protect existing commas from the digit-group strip
         t = re.sub(r"(?<=\d)\0(?=\d{3}\b)", "", t)  # 1,000 -> 1000 (drop thousands separators)
         t = t.replace("\0", ",")
@@ -1380,6 +1398,8 @@ def _synthesize_stream(req: TTSRequest, client: str = "unspecified"):
                     seg_mnt = min(mnt, max(96, len(p) * 3 + 64))
                     o = _synth_no_stuck_words(p, req, seg_mnt, temp, emo_id, energy, strength)
                 except HTTPException as exc:   # cancelled / failed mid-stream: end the stream
+                    if n_done == 0:
+                        raise                  # nothing sent yet: becomes a real HTTP error (see below)
                     print(f"[stream] stopped: {exc.detail}", flush=True)
                     return
                 finally:
@@ -1443,7 +1463,17 @@ def _synthesize_stream(req: TTSRequest, client: str = "unspecified"):
                                  req, client)
                 except Exception as exc:  # noqa: BLE001 - history must never break a request
                     print(f"[history] not saved ({exc})", flush=True)
-    return _prebuffer(gen(), STREAM_BUFFER_SEC)
+    # Run the first sentence now, before the response starts, so a request
+    # that fails or is cancelled straight away gets a proper HTTP error
+    # instead of an empty "200 OK".
+    stream = _prebuffer(gen(), STREAM_BUFFER_SEC)
+    first = next(stream, None)
+
+    def chained():
+        if first is not None:
+            yield first
+        yield from stream
+    return chained()
 
 
 def _prebuffer(chunks, seconds: float):
@@ -1849,7 +1879,7 @@ def _synth_no_stuck_words(text: str, req: TTSRequest, mnt: int, temp: float,
                   f"retries; shipping as-is: {text[:60]!r}", flush=True)
     if not req.fix_stuck_words:
         return out
-    for attempt in range(1, STUCK_WORD_RETRIES + 1):
+    for attempt in range(STUCK_WORD_RETRIES + 1):   # first check + one per retry
         stuck = _find_stuck_word(out["wav"], text, out["duration_sec"])
         if stuck is None:
             return out
@@ -1858,7 +1888,7 @@ def _synth_no_stuck_words(text: str, req: TTSRequest, mnt: int, temp: float,
                   f"retries; shipping as-is", flush=True)
             return out
         print(f"[stuck-word] {stuck} ran anomalously long, retrying "
-              f"({attempt}/{STUCK_WORD_RETRIES})", flush=True)
+              f"({attempt + 1}/{STUCK_WORD_RETRIES})", flush=True)
         out = _synth_verified(text, req, mnt, temp, emo_id, energy, strength)
     return out
 
@@ -1940,12 +1970,13 @@ def preset_get():
 
 
 @app.post("/preset")
-def preset_set(name: str = Query(..., description="quality|balanced|low_vram|potato")):
+def preset_set(request: Request, name: str = Query(..., description="quality|balanced|low_vram|potato")):
     """Hot-swap the performance/VRAM preset: reloads the model in the background
     (~30-90s). The page polls /health until the new preset is live."""
+    _check_admin(request)
     if name not in PRESETS:
         raise HTTPException(status_code=400, detail=f"unknown preset '{name}'; pick one of {list(PRESETS)}")
-    if name == _active_preset and not _reload_state["busy"]:
+    if name == _active_preset and _runner is not None and not _reload_state["busy"]:
         return {"status": "unchanged", "active": _active_preset}
     with _reload_lock:
         if _reload_state["busy"]:
@@ -2249,10 +2280,11 @@ def pronunciations_get():
 
 
 @app.put("/pronunciations")
-def pronunciations_put(payload: dict = Body(...)):
+def pronunciations_put(request: Request, payload: dict = Body(...)):
     """Replace pronunciations.txt (the master list: always applied first, hot-
     reloaded, so the next request uses it). Written in place so a bind-mounted
     file keeps working."""
+    _check_admin(request)
     text = payload.get("text")
     if not isinstance(text, str) or len(text) > 500_000:
         raise HTTPException(400, "text must be a string under 500 KB")
@@ -2265,9 +2297,11 @@ def pronunciations_put(payload: dict = Body(...)):
 
 @app.get("/normalize")
 def normalize_preview(text: str = Query(..., min_length=1), expand_numbers: bool = True,
-                      auto_respell: bool = True):
+                      auto_respell: Optional[bool] = None):
     """See exactly what text the model will receive (no synthesis). Handy for
     tuning pronunciations.txt: GET /normalize?text=I%20beg%20you..."""
+    if auto_respell is None:
+        auto_respell = AUTO_RESPELL_DEFAULT   # same default a real request gets
     mapping, _ = _get_pronunciations()
     # run the respell pass separately so the preview can report what it did
     _, respelled = _auto_respell(_apply_respellings(text)) if auto_respell else (text, {})
@@ -2506,6 +2540,8 @@ def cancel(request: Request, scope: str = Query("mine", description="mine|all"))
     global _cancel_all_gen
     if scope not in ("mine", "all"):
         raise HTTPException(status_code=400, detail="scope must be 'mine' or 'all'")
+    if scope == "all":
+        _check_admin(request)   # stopping your own requests never needs the key
     client = _client_app(request)
     with _cancel_lock:
         if scope == "all":
@@ -2542,7 +2578,8 @@ def history_list(limit: int = Query(200, ge=1, le=5000),
 
 
 @app.delete("/history/{hid}")
-def history_delete(hid: str):
+def history_delete(request: Request, hid: str):
+    _check_admin(request)
     if not _HISTORY_ID_RE.match(hid):
         raise HTTPException(status_code=400, detail="bad id")
     with _history_lock:
@@ -2555,7 +2592,8 @@ def history_delete(hid: str):
 
 
 @app.delete("/history")
-def history_clear():
+def history_clear(request: Request):
+    _check_admin(request)
     n = 0
     with _history_lock:
         for f in HISTORY_DIR.glob("*.wav"):
@@ -2663,7 +2701,7 @@ function fxLoadForVoice(){
 async function fxSave(preview){
   const body={speaker_id:+document.getElementById('s').value,fx:document.getElementById('fxsel').value,
               strength:+document.getElementById('fxstr').value};
-  const r=await fetch('/voice_fx',{method:'POST',headers:{'Content-Type':'application/json','X-Client-App':'webui'},body:JSON.stringify(body)});
+  const r=await adminFetch('/voice_fx',{method:'POST',headers:{'Content-Type':'application/json','X-Client-App':'webui'},body:JSON.stringify(body)});
   if(!r.ok){ document.getElementById('fxstat').textContent='error: '+(await r.json()).detail; return; }
   fxData=await r.json(); fxLoadForVoice();
   document.getElementById('fxstat').textContent='saved - applies to this voice for every caller';
@@ -2678,6 +2716,18 @@ _SETTINGS_PAGE_JS = """<script>
 let setData=null;
 function setKeyGet(){ try{return sessionStorage.getItem('ponetts_admin_key')||'';}catch(e){return '';} }
 function setKeyPut(k){ try{sessionStorage.setItem('ponetts_admin_key',k);}catch(e){} }
+// fetch() for anything that changes the server: sends the saved admin key and,
+// if the server says it's missing or wrong, asks for it once and retries.
+async function adminFetch(url,opts){
+ opts=opts||{}; const h=Object.assign({},opts.headers||{});
+ const k=setKeyGet(); if(k) h['X-Admin-Key']=k;
+ let r=await fetch(url,Object.assign({},opts,{headers:h}));
+ if(r.status===401){
+  const nk=(prompt('This needs the admin key (MOSS_ADMIN_KEY):')||'').trim();
+  if(nk){ h['X-Admin-Key']=nk; r=await fetch(url,Object.assign({},opts,{headers:h})); if(r.ok) setKeyPut(nk); }
+ }
+ return r;
+}
 async function setToggle(){
  const b=document.getElementById('setbox'); b.hidden=!b.hidden;
  if(!b.hidden) await setLoad();
@@ -2781,7 +2831,7 @@ function pronAdd(){
 }
 async function pronSave(speak){
   try{
-    const r=await fetch('/pronunciations',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:$('ptxt').value})});
+    const r=await adminFetch('/pronunciations',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:$('ptxt').value})});
     if(!r.ok){ $('pronst').textContent='save failed: '+(await r.json()).detail; return; }
     const j=await r.json(); $('pronent').textContent=j.entries+' entries'; $('pronst').textContent='saved, applies to the next request';
     if(speak) go();
@@ -2796,7 +2846,7 @@ async function pronCheck(){
 async function stopGen(scope){
   if(scope==='all' && !confirm('Stop every generation, including the VN and SillyTavern?')) return;
   try{
-    const r=await fetch('/cancel?scope='+scope,{method:'POST',headers:{'X-Client-App':'webui'}});
+    const r=await adminFetch('/cancel?scope='+scope,{method:'POST',headers:{'X-Client-App':'webui'}});
     const j=await r.json();
     $('st').textContent='stop sent: '+j.cancelled+' request(s) cancelled (current sentence finishes first)';
   }catch(e){ $('st').textContent='stop failed: '+e; }
@@ -2847,14 +2897,14 @@ async function loadHistory(){
     const dl=el('a','', 'download'); dl.href=it.url; dl.download=it.id+'.wav'; acts.appendChild(dl);
     const del=el('button','', 'delete');
     del.onclick=async()=>{ if(!confirm('Delete this clip?')) return;
-      const r=await fetch('/history/'+encodeURIComponent(it.id),{method:'DELETE'}); if(r.ok) row.remove(); };
+      const r=await adminFetch('/history/'+encodeURIComponent(it.id),{method:'DELETE'}); if(r.ok) row.remove(); };
     acts.appendChild(del); row.appendChild(acts);
     list.appendChild(row);
   }
 }
 async function clearHistory(){
   if(!confirm('Delete ALL saved clips?')) return;
-  await fetch('/history',{method:'DELETE'}); loadHistory();
+  await adminFetch('/history',{method:'DELETE'}); loadHistory();
 }
 pollActivity(); loadHistory();
 </script></body></html>"""
@@ -2934,7 +2984,7 @@ async function loadPresets(){{
 }}
 async function setPreset(){{
  const name=presetSel.value;
- const r=await fetch('/preset?name='+encodeURIComponent(name),{{method:'POST'}});
+ const r=await adminFetch('/preset?name='+encodeURIComponent(name),{{method:'POST'}});
  if(!r.ok){{pstat.textContent='error: '+(await r.json()).detail;return;}}
  const j=await r.json();
  if(j.status==='unchanged'){{pstat.textContent='already on '+name;return;}}
@@ -3065,7 +3115,6 @@ def _resolve_vocoder(requested: str) -> str:
 def build_runner(preset: str, max_new_tokens: Optional[int] = None) -> None:
     global _runner, _default_max_new_tokens, _active_preset
     preset = preset if preset in PRESETS else DEFAULT_PRESET
-    _active_preset = preset
     cfg_p = PRESETS[preset]
     # env still wins (back-compat / power users): MOSS_DECODER_RUNTIME overrides vocoder
     decoder_runtime = _resolve_vocoder(os.environ.get("MOSS_DECODER_RUNTIME", cfg_p["vocoder"]))
@@ -3080,15 +3129,18 @@ def build_runner(preset: str, max_new_tokens: Optional[int] = None) -> None:
     )
     print(f"[server] vocoder={decoder_runtime} opt={cfg_p['opt']} quant={quant} "
           f"max_new_tokens={_default_max_new_tokens}", flush=True)
-    _runner = OptimizedTTSRunner(cfg)
-    # warm up so the first real request is fast
+    runner = OptimizedTTSRunner(cfg)
+    # warm up so the first real request is fast. Published as _runner only
+    # after this succeeds, so a failed load never leaves a half-working model.
     print("[server] warming up...", flush=True)
     with _lock:
-        _runner.synthesize(text="Warm up.", speaker_id=31, max_new_tokens=_default_max_new_tokens,
-                           style_emotion_id=DEFAULT_EMOTION_ID, style_energy=DEFAULT_ENERGY)
+        runner.synthesize(text="Warm up.", speaker_id=31, max_new_tokens=_default_max_new_tokens,
+                          style_emotion_id=DEFAULT_EMOTION_ID, style_energy=DEFAULT_ENERGY)
+        _runner = runner
     if _RESPELL_AVAILABLE and FIX_PRON_DEFAULT:
         # preload whisper (CPU) in the background so the first verified line is fast
         threading.Thread(target=_get_whisper, daemon=True).start()
+    _active_preset = preset      # only once it has actually loaded
     print(f"[server] ready. device={_runner.device} sr={_runner.sample_rate} "
           f"speakers={len(SPEAKERS)} temp={_default_audio_temperature}", flush=True)
 
@@ -3331,8 +3383,9 @@ def voice_blend_get():
 
 
 @app.post("/voice_blend")
-def voice_blend_set(req: BlendRequest):
+def voice_blend_set(req: BlendRequest, request: Request):
     global _blend_default
+    _check_admin(request)
     if req.speaker_id is not None:
         if req.speaker_id not in SPEAKER_IDS:
             raise HTTPException(status_code=400, detail=f"unknown speaker_id {req.speaker_id}")
@@ -3601,7 +3654,8 @@ def voice_fx_get():
 
 
 @app.post("/voice_fx")
-def voice_fx_set(req: FxRequest):
+def voice_fx_set(req: FxRequest, request: Request):
+    _check_admin(request)
     if req.speaker_id not in SPEAKER_IDS:
         raise HTTPException(status_code=400, detail=f"unknown speaker_id {req.speaker_id}")
     if req.fx != "off" and req.fx not in FX_NAMES:
@@ -3621,7 +3675,10 @@ def voice_fx_set(req: FxRequest):
 # request with no restart. Changes are saved to settings.json in the data
 # folder and win over the environment; "reset" goes back to the values the
 # server started with. If MOSS_ADMIN_KEY is set, saving needs the key (sent as
-# the X-Admin-Key header). Reading the settings and generating speech never do.
+# the X-Admin-Key header), and so does everything else that changes the
+# server: preset, pronunciations, voice effects and blends, deleting history,
+# and "stop all". Reading, generating speech and stopping your own requests
+# never do.
 # ----------------------------------------------------------------------------
 import hmac
 
@@ -3810,6 +3867,26 @@ def _persisted_preset() -> Optional[str]:
     return None
 
 
+_PRESET_ENV_SEEN = DATA_DIR / ".preset_env"
+
+
+def _sync_env_preset() -> None:
+    """If MOSS_PERF_PRESET differs from the value seen at the last start, it
+    was changed on purpose: save it to preset.conf so it takes effect."""
+    env = os.environ.get("MOSS_PERF_PRESET", "").strip()
+    if env not in PRESETS:
+        return
+    try:
+        seen = _PRESET_ENV_SEEN.read_text(encoding="utf-8").strip() if _PRESET_ENV_SEEN.exists() else ""
+        if env != seen:
+            PRESET_FILE.write_text(env + "\n", encoding="utf-8")
+            _PRESET_ENV_SEEN.write_text(env + "\n", encoding="utf-8")
+            if seen:
+                print(f"[server] MOSS_PERF_PRESET changed ({seen} -> {env}); using {env}", flush=True)
+    except OSError:
+        pass
+
+
 def _reload_worker(preset: str) -> None:
     """Drop the current model, free VRAM, and load a new preset. Runs in a thread
     so the HTTP request that triggered it returns immediately; the web page polls
@@ -3847,13 +3924,19 @@ def main() -> None:
                    help="default audio sampling temperature for requests that don't set one "
                         "(default: env MOSS_AUDIO_TEMPERATURE, then 0.85)")
     p.add_argument("--preset", default=None, choices=list(PRESETS),
-                   help="performance/VRAM preset (default: env MOSS_PERF_PRESET, "
-                        "then preset.conf, then 'quality')")
+                   help="performance/VRAM preset (default: preset.conf, then env "
+                        f"MOSS_PERF_PRESET, then '{DEFAULT_PRESET}')")
     args = p.parse_args()
 
-    # Resolve preset: CLI flag > env > persisted preset.conf (set by the dropdown) > default
+    # Resolve preset: CLI flag > preset.conf (the web dropdown's choice) > env > default.
+    # A NEW MOSS_PERF_PRESET value (e.g. re-running run.sh and picking another
+    # preset) is written to preset.conf once, so it still takes effect; after
+    # that the dropdown's choice survives restarts.
     if args.preset is None:
-        args.preset = os.environ.get("MOSS_PERF_PRESET") or _persisted_preset() or DEFAULT_PRESET
+        _sync_env_preset()
+        args.preset = _persisted_preset() or os.environ.get("MOSS_PERF_PRESET") or DEFAULT_PRESET
+        if args.preset not in PRESETS:
+            args.preset = DEFAULT_PRESET
 
     # CLI --temperature overrides the env/hardcoded default
     if args.temperature is not None:

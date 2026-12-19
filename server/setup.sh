@@ -45,7 +45,7 @@ fi
 echo
 echo "[setup] done."
 echo
-echo "Pick a performance preset to match your GPU's VRAM (default: quality):"
+echo "Pick a performance preset to match your GPU's VRAM (default: balanced):"
 echo "    ./tts.py preset quality    # ~16 GB cards  (fastest)"
 echo "    ./tts.py preset balanced   # ~10-12 GB"
 echo "    ./tts.py preset low_vram   # ~8 GB"
