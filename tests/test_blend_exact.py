@@ -42,7 +42,7 @@ def run(mode: str) -> None:
     ns = dict(torch=torch, time=time, os=os, Path=Path, Optional=Optional, HTTPException=HTTPException,
               print=lambda *a, **k: None, _runner=runner, _blend_load_factors=lambda: factors,
               _blend_scale=1.0, _blend_scaling=SCALING, _blend_base=None, _blend_base_scale=1.0,
-              _blend_exact_mode=None, _BLEND_CHUNK_ROWS=64, _BLEND_RETRIES=3,
+              _blend_exact_mode=None, _BLEND_CHUNK_ROWS=64, _BLEND_RETRIES=3, _BLEND_EXACT_CHUNK_BYTES=32 * 2**20,
               BLEND_EXACT_SPARE_BYTES=4 * 2**30, BLEND_EXACT_ENV=mode)
     exec(CODE, ns)
 

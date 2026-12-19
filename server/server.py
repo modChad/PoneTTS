@@ -998,11 +998,21 @@ def _client_app(request: Request) -> str:
     return "unspecified"
 
 
+_QUIET_PATHS = {"/health", "/history", "/preset", "/voice_fx", "/voice_blend", "/settings",
+                "/speakers", "/gpu", "/pronunciations", "/normalize", "/favicon.ico", "/"}
+
+
 @app.middleware("http")
 async def _request_log_middleware(request: Request, call_next):
     t0 = time.time()
     response = await call_next(request)
     dt = time.time() - t0
+    # the web page polls /health every few seconds and reloads lists; logging
+    # every one buried the lines that matter. Failures are still logged.
+    path = request.url.path
+    if (request.method == "GET" and response.status_code < 400
+            and (path in _QUIET_PATHS or path.startswith(("/history/files/", "/st_cache/")))):
+        return response
     client_ip = request.client.host if request.client else "-"
     ts = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
     print(f"[req] {ts} client={_client_app(request)} ip={client_ip} "
@@ -1058,6 +1068,22 @@ def _stats_summary(stats: dict) -> Optional[dict]:
     out["regenerated"] = max(0, int(stats.get("gens", 0)) - sentences)
     out["trims"] = int(stats.get("trims", 0))
     return out
+
+
+def _log_summary(voice: str, client: str, audio_sec: float, took_sec: float, stats: dict) -> None:
+    s = _stats_summary(stats) or {}
+    parts = [f"{s.get('sentences', 0)} sentences", f"model {s.get('model_sec', 0)}s",
+             f"vocoder {s.get('vocoder_sec', 0)}s"]
+    for key, label in (("check_sec", "checks"), ("wait_sec", "queued"), ("blend_sec", "voice blend")):
+        if s.get(key, 0) >= 0.1:
+            parts.append(f"{label} {s[key]}s")
+    if s.get("regenerated"):
+        parts.append(f"{s['regenerated']} regenerated")
+    if s.get("trims"):
+        parts.append(f"{s['trims']} trimmed")
+    speed = audio_sec / took_sec if took_sec > 0 else 0
+    print(f"[tts] {voice} ({client}): {audio_sec:.1f}s audio in {took_sec:.1f}s "
+          f"({speed:.2f}x real time) | " + " | ".join(parts), flush=True)
 
 
 def _ticket_open(client: str, text: str) -> "_Ticket":
@@ -1165,6 +1191,8 @@ def _synthesize(req: TTSRequest, client: str = "unspecified") -> dict:
     out = _fx_apply_to_out(out, req.speaker_id)     # the voice's own effect, if one is set
     out["gen_sec"] = time.time() - t_start          # wall-clock time to generate (shown in history)
     out["stats"] = ticket.stats
+    _log_summary(_speaker_name(req.speaker_id), client, float(out.get("duration_sec", 0)),
+                 out["gen_sec"], ticket.stats)
     _history_add(out, req, client)
     return out
 
@@ -1434,7 +1462,6 @@ def _synthesize_stream(req: TTSRequest, client: str = "unspecified"):
                     pcm = h.readframes(h.getnframes())
                 n_done += 1
                 audio_sec += len(pcm) / 2 / sr
-                print(f"[stream] sentence {n_done}/{n_clauses} generated: {len(pcm) / 2 / sr:.1f}s audio, {time.time() - t_start:.1f}s elapsed", flush=True)
                 if n_done == n_clauses:
                     _ticket_close(ticket)    # generation is over; don't show "generating" while the client drains the rest
                 if not pieces:
@@ -1468,7 +1495,8 @@ def _synthesize_stream(req: TTSRequest, client: str = "unspecified"):
                     pieces.append(chunk)
                     yield chunk
             done = True
-            print(f"[stream] finished: {n_done} sentences, {audio_sec:.1f}s audio in {time.time() - t_start:.1f}s", flush=True)
+            _log_summary(_speaker_name(req.speaker_id), f"{client}, streamed", audio_sec,
+                         time.time() - t_start, ticket.stats)
         except GeneratorExit:
             print(f"[stream] client disconnected after {n_done} of {n_clauses} sentences ({audio_sec:.1f}s audio, {time.time() - t_start:.1f}s elapsed); line not saved to history", flush=True)
             raise
@@ -1722,6 +1750,15 @@ def _synth_once(text: str, req: TTSRequest, mnt: int, temp: float,
                       f"dec={result.get('decode_sec', 0):.2f} "
                       f"audio={result.get('audio_sec', 0):.2f} "
                       f"tok={result.get('generated_tokens', 0)}")
+            _t = getattr(_tl, "ticket", None)
+            _g, _ns = (int(_t.stats.get("gens", 0)), int(_t.stats.get("sentences", 0))) if _t else (0, 0)
+            _n = f"{_g}/{_ns} " if 0 < _g <= _ns else ("(redo) " if _g else "")
+            print(f"[tts]   sentence {_n}{duration:.1f}s audio | model "
+                  f"{float(result.get('generate_sec', 0) or 0):.1f}s | vocoder "
+                  f"{float(result.get('decode_sec', 0) or 0):.1f}s | {_gen_tok} tokens"
+                  + (" | hit the token cap" if _gen_tok >= mnt - 2 else "")
+                  + (" | FAILED, will regenerate" if gen_failed else "")
+                  + f" | {text[:50]!r}", flush=True)
         except HTTPException:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -3224,6 +3261,7 @@ BLEND_EXACT_SPARE_BYTES = 4 * 2**30   # auto mode: RAM that must stay free after
 _blend_base: Optional[dict] = None    # adapter layer name -> CPU copy of its weight
 _blend_base_scale: float = 1.0        # the blend that copy was taken at
 _blend_exact_mode: Optional[bool] = None   # decided once per loaded model
+_BLEND_EXACT_CHUNK_BYTES = 32 * 2**20       # GPU scratch per piece when rebuilding (fp32)
 
 
 def _available_ram_bytes() -> Optional[int]:
@@ -3275,11 +3313,25 @@ def _blend_exact_base(resolved: dict) -> Optional[dict]:
                   f"(set MOSS_BLEND_EXACT=1 to force)", flush=True)
             return None
     t0 = time.time()
-    _blend_base = {n: m.weight.detach().to("cpu", copy=True) for n, m in resolved.items()}
+    # Pinned (page-locked) RAM copies to the GPU several times faster than
+    # ordinary RAM; fall back to ordinary RAM if the system won't pin this much.
+    base, pinned = {}, True
+    for n, m in resolved.items():
+        w = m.weight.detach()
+        if pinned and w.is_cuda:
+            try:
+                base[n] = torch.empty(w.shape, dtype=w.dtype, pin_memory=True).copy_(w)
+                continue
+            except RuntimeError:
+                pinned = False
+                base = {k: v.clone() for k, v in base.items()}   # unpin what was already copied
+        base[n] = w.to("cpu", copy=True)
+    _blend_base = base
     _blend_base_scale = _blend_scale
     _blend_exact_mode = True
-    print(f"[blend] exact mode on: clean copy of {len(_blend_base)} layers in system RAM "
-          f"({need_gb:.1f} GB, {time.time() - t0:.1f}s)", flush=True)
+    print(f"[blend] exact mode on: clean copy of {len(_blend_base)} layers in "
+          f"{'pinned ' if pinned else ''}system RAM ({need_gb:.1f} GB, {time.time() - t0:.1f}s)",
+          flush=True)
     return _blend_base
 
 
@@ -3474,17 +3526,19 @@ def _blend_shift_locked(target: float) -> int:
 
 def _blend_rebuild(resolved: dict, factors: dict, base: dict, target: float) -> None:
     """Exact mode: set every patched layer to clean copy + (target - copy's
-    blend) * delta, in row-chunks. On failure, the chunks already changed are
+    blend) * delta. Works in pieces of about _BLEND_EXACT_CHUNK_BYTES so the
+    GPU scratch space stays small on 8 GB cards, while big enough pieces keep
+    the copy from system RAM fast. On failure, the pieces already changed are
     rebuilt at the current blend, so the weights are never left half-way."""
     done: list[tuple] = []
 
-    def set_chunk(name, w, A_dev, start, end, scale):
-        B = factors[name][1]
+    def set_chunk(name, w, A_dev, B_dev, start, end, scale):
         attempt = 0
         while True:
             try:
-                delta = (B[start:end].to(w.device) @ A_dev) * (_blend_scaling * (scale - _blend_base_scale))
-                fresh = base[name][start:end].to(w.device, torch.float32) + delta
+                # copy=True: always a fresh tensor, so the clean copy itself is never changed
+                fresh = base[name][start:end].to(w.device, non_blocking=True).to(torch.float32, copy=True)
+                fresh.addmm_(B_dev[start:end], A_dev, alpha=_blend_scaling * (scale - _blend_base_scale))
                 w[start:end].copy_(fresh.to(w.dtype))
                 return
             except torch.cuda.OutOfMemoryError:
@@ -3498,15 +3552,16 @@ def _blend_rebuild(resolved: dict, factors: dict, base: dict, target: float) -> 
         try:
             for name, (A, B) in factors.items():
                 w = resolved[name].weight
-                A_dev = A.to(w.device)
-                for start in range(0, B.shape[0], _BLEND_CHUNK_ROWS):
-                    end = min(start + _BLEND_CHUNK_ROWS, B.shape[0])
-                    set_chunk(name, w, A_dev, start, end, target)
-                    done.append((name, w, A_dev, start, end))
+                A_dev, B_dev = A.to(w.device), B.to(w.device)   # small: rank x in, out x rank
+                rows = max(_BLEND_CHUNK_ROWS, _BLEND_EXACT_CHUNK_BYTES // (4 * max(1, A.shape[1])))
+                for start in range(0, B.shape[0], rows):
+                    end = min(start + rows, B.shape[0])
+                    set_chunk(name, w, A_dev, B_dev, start, end, target)
+                    done.append((name, w, A_dev, B_dev, start, end))
         except Exception:
-            for name, w, A_dev, start, end in reversed(done):
+            for name, w, A_dev, B_dev, start, end in reversed(done):
                 try:
-                    set_chunk(name, w, A_dev, start, end, _blend_scale)
+                    set_chunk(name, w, A_dev, B_dev, start, end, _blend_scale)
                 except torch.cuda.OutOfMemoryError:
                     print("[blend] CRITICAL: rollback could not complete — "
                           "live weights may be partially blended. Restart "
