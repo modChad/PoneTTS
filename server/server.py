@@ -1028,7 +1028,7 @@ _tl = threading.local()           # the ticket of the request this thread is ser
 
 
 class _Ticket:
-    __slots__ = ("client", "text", "started", "all_gen", "client_gen", "state")
+    __slots__ = ("client", "text", "started", "all_gen", "client_gen", "state", "stats")
 
     def __init__(self, client: str, text: str):
         self.client = client
@@ -1037,6 +1037,27 @@ class _Ticket:
         self.all_gen = _cancel_all_gen
         self.client_gen = _cancel_client_gen.get(client, 0)
         self.state = "queued"     # queued -> generating
+        self.stats: dict = {}     # where the time went (see _stat), saved with the history entry
+
+
+def _stat(key: str, amount: float = 1.0) -> None:
+    """Add to the current request's timing stats (no-op outside a request)."""
+    t = getattr(_tl, "ticket", None)
+    if t is not None:
+        t.stats[key] = t.stats.get(key, 0) + amount
+
+
+def _stats_summary(stats: dict) -> Optional[dict]:
+    """The stats as saved in history: seconds rounded, retries worked out."""
+    if not stats:
+        return None
+    out = {k: round(float(stats.get(k, 0)), 1)
+           for k in ("model_sec", "vocoder_sec", "check_sec", "wait_sec", "blend_sec")}
+    sentences = int(stats.get("sentences", 0))
+    out["sentences"] = sentences
+    out["regenerated"] = max(0, int(stats.get("gens", 0)) - sentences)
+    out["trims"] = int(stats.get("trims", 0))
+    return out
 
 
 def _ticket_open(client: str, text: str) -> "_Ticket":
@@ -1116,6 +1137,7 @@ def _history_add(out: dict, req: "TTSRequest", client: str) -> None:
             "temperature": req.audio_temperature if req.audio_temperature is not None
                            else _default_audio_temperature,
             "preset": _active_preset,
+            "stats": _stats_summary(out.get("stats") or {}),
         }
         with _history_lock:
             (HISTORY_DIR / f"{hid}.wav").write_bytes(out["wav"])
@@ -1142,6 +1164,7 @@ def _synthesize(req: TTSRequest, client: str = "unspecified") -> dict:
         _ticket_close(ticket)
     out = _fx_apply_to_out(out, req.speaker_id)     # the voice's own effect, if one is set
     out["gen_sec"] = time.time() - t_start          # wall-clock time to generate (shown in history)
+    out["stats"] = ticket.stats
     _history_add(out, req, client)
     return out
 
@@ -1218,6 +1241,7 @@ def _prepare_synth(req: TTSRequest):
 
 def _synthesize_inner(req: TTSRequest) -> dict:
     clauses, mnt, temp = _prepare_synth(req)
+    _stat("sentences", len(clauses))
     return _synth_pauses(clauses, req, mnt, temp)
 
 
@@ -1383,6 +1407,7 @@ def _synthesize_stream(req: TTSRequest, client: str = "unspecified"):
     def gen():
         t_start = time.time()
         ticket = _ticket_open(client, req.text)
+        ticket.stats["sentences"] = len(clauses)
         pieces = []
         sr = 0
         done = False
@@ -1459,7 +1484,7 @@ def _synthesize_stream(req: TTSRequest, client: str = "unspecified"):
                         h.setframerate(sr)
                         h.writeframes(raw)
                     _history_add({"wav": buf.getvalue(), "duration_sec": len(raw) / 2 / sr,
-                                  "gen_sec": time.time() - t_start},
+                                  "gen_sec": time.time() - t_start, "stats": ticket.stats},
                                  req, client)
                 except Exception as exc:  # noqa: BLE001 - history must never break a request
                     print(f"[history] not saved ({exc})", flush=True)
@@ -1641,6 +1666,7 @@ def _loop_guard_trim(audio, text: str, sr: int, capped: bool):
         n_samp = min(audio.numel(), int(cut * sr))
         print(f"[loop-guard] {how}: heard {len(words)} words for a {target_n}-word "
               f"line; trimmed {dur:.1f}s -> {cut:.1f}s", flush=True)
+        _stat("trims")
         return (audio[..., :n_samp] if audio.dim() > 1 else audio[:n_samp]), False
     except Exception as exc:  # noqa: BLE001 - guard must never break synthesis
         print(f"[loop-guard] skipped ({exc})", flush=True)
@@ -1650,9 +1676,13 @@ def _loop_guard_trim(audio, text: str, sr: int, capped: bool):
 def _synth_once(text: str, req: TTSRequest, mnt: int, temp: float,
                 emo_id: int, energy: float, strength: Optional[float] = None) -> dict:
     text = text.replace("—", ", ")   # pause marks are for _synth_pauses, never the model
+    t_wait = time.time()
     with _lock:
+        _stat("wait_sec", time.time() - t_wait)   # waiting for other requests to finish
         _check_cancelled()   # queued, between sentences, or before a retry
+        t_blend = time.time()
         _blend_sync_for_speaker(req.speaker_id)
+        _stat("blend_sec", time.time() - t_blend)
         # emotion over-drive: the model's conditioner takes a strength multiplier
         # (config.style_feature_scale); it's read per forward pass, so set it per
         # request and always reset — 1.0 when the request doesn't ask.
@@ -1674,9 +1704,14 @@ def _synth_once(text: str, req: TTSRequest, mnt: int, temp: float,
                 style_energy=energy,
             )
             audio = result["audio"]
+            _stat("gens")
+            _stat("model_sec", float(result.get("generate_sec", 0) or 0))
+            _stat("vocoder_sec", float(result.get("decode_sec", 0) or 0))
             _gen_tok = int(result.get("generated_tokens", 0) or 0)
+            t_check = time.time()
             audio, gen_failed = _loop_guard_trim(audio, text, _runner.sample_rate,
                                                  _gen_tok >= mnt - 2)
+            _stat("check_sec", time.time() - t_check)
             if req.trim_silence:
                 audio = shorten_silences(
                     audio, _runner.sample_rate, max_gap_ms=req.silence_max_gap_ms
@@ -1880,7 +1915,9 @@ def _synth_no_stuck_words(text: str, req: TTSRequest, mnt: int, temp: float,
     if not req.fix_stuck_words:
         return out
     for attempt in range(STUCK_WORD_RETRIES + 1):   # first check + one per retry
+        t_check = time.time()
         stuck = _find_stuck_word(out["wav"], text, out["duration_sec"])
+        _stat("check_sec", time.time() - t_check)
         if stuck is None:
             return out
         if attempt == STUCK_WORD_RETRIES:
@@ -2890,6 +2927,14 @@ async function loadHistory(){
   for(const it of j.items){
     const row=el('div','h');
     row.appendChild(el('div','meta', it.time.replace('T',' ')+'  ·  '+it.voice+'  ·  '+it.client+'  ·  '+it.duration_sec+'s'+(it.gen_sec!=null?' (took '+it.gen_sec+'s)':'')+'  ·  temp '+it.temperature));
+    if(it.stats){ const s=it.stats, p=[s.sentences+' sentence'+(s.sentences==1?'':'s'),
+        'model '+s.model_sec+'s','vocoder '+s.vocoder_sec+'s'];
+      if(s.check_sec>=0.1) p.push('checks '+s.check_sec+'s');
+      if(s.wait_sec>=0.5) p.push('queued '+s.wait_sec+'s');
+      if(s.blend_sec>=0.1) p.push('voice blend '+s.blend_sec+'s');
+      if(s.regenerated) p.push(s.regenerated+' regenerated');
+      if(s.trims) p.push(s.trims+' trimmed');
+      row.appendChild(el('div','meta', p.join('  ·  '))); }
     const t=el('div','txt', it.text); t.title='click to show all'; t.onclick=()=>t.classList.toggle('open');
     row.appendChild(t);
     const au=el('audio'); au.controls=true; au.preload='none'; au.src=it.url; row.appendChild(au);
