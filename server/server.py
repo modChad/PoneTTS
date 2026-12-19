@@ -3249,13 +3249,27 @@ def build_runner(preset: str, max_new_tokens: Optional[int] = None) -> None:
     #                      2-core machine where max-autotune warm-up takes 25+ min
     opt_mode = os.environ.get("MOSS_OPT_MODE", "").strip() or cfg_p["opt"]
     compile_mode = os.environ.get("MOSS_COMPILE_MODE", "").strip() or cfg_p["compile"]
+    #   MOSS_GLOBAL_COMPILE_MODE  torch.compile mode for the model's main transformer
+    #                      (the bundle uses "default"), e.g. "max-autotune-no-cudagraphs"
+    extra_cfg = {}
+    global_mode = os.environ.get("MOSS_GLOBAL_COMPILE_MODE", "").strip()
+    if global_mode:
+        import dataclasses
+        if "global_compile_mode" in {f.name for f in dataclasses.fields(OptimizedTTSConfig)}:
+            extra_cfg["global_compile_mode"] = global_mode
+        else:
+            print("[server] WARNING: this model bundle has no global_compile_mode option; "
+                  "MOSS_GLOBAL_COMPILE_MODE ignored", flush=True)
+            global_mode = ""
     cfg = OptimizedTTSConfig(
         decoder_runtime=decoder_runtime,
         torch_opt_mode=opt_mode,
-        compile_mode=compile_mode,   # e.g. "default" on a 2-core Colab, where max-autotune warm-up takes 25+ min
+        compile_mode=compile_mode,
         tts_quantization=quant,
+        **extra_cfg,
     )
-    print(f"[server] vocoder={decoder_runtime} opt={opt_mode} compile={compile_mode} quant={quant} "
+    print(f"[server] vocoder={decoder_runtime} opt={opt_mode} compile={compile_mode} "
+          f"global_compile={global_mode or 'bundle default'} quant={quant} "
           f"max_new_tokens={_default_max_new_tokens}", flush=True)
     runner = OptimizedTTSRunner(cfg)
     _set_synth_extra(runner)
