@@ -3061,7 +3061,7 @@ button.stop{{background:#fbe9e9;border:1px solid #d99}} button.small{{flex:0 0 a
 <p id=act></p>
 <div class=box id=svbox><div class=row><strong style="flex:1">Pronunciation survey</strong>
 <input id=svname value=pilot title="Survey name. An existing name resumes that survey." style="width:7em;flex:0 0 auto;font-size:14px;padding:4px">
-<input id=svcount type=number value=500 min=1 title="How many words to test (new surveys only)" style="width:6em;flex:0 0 auto;font-size:14px;padding:4px">
+<input id=svcount type=number value=200 min=1 title="How many words to test (new surveys only)" style="width:6em;flex:0 0 auto;font-size:14px;padding:4px">
 <button class=small onclick=svStart() title="Tests words in every voice with Whisper and looks for respellings that fix the failures. Takes hours; progress is saved, so it can be stopped and resumed.">Start / resume</button>
 <button class="small stop" onclick=svStop()>Stop</button>
 <a id=svrep href="/pron_survey/report" style="font-size:13px;flex:0 0 auto">report (CSV)</a></div>
@@ -4223,7 +4223,21 @@ def _reload_worker(preset: str) -> None:
 #               in both sentences
 # ----------------------------------------------------------------------------
 SURVEY_DIR = DATA_DIR / "pron_survey"
-_SURVEY_CARRIERS = ("The word is {w}.", "I said {w} again today.")
+# (test sentence, its own known words, how many of them Whisper must hear for
+# the test to count). If Whisper can't even hear the sentence's own words, it
+# is struggling with the voice and the result is "unsure", not a failure.
+_SURVEY_CARRIERS = (("The word is {w}.", ("word", "is"), 2),
+                    ("I said {w} again today.", ("said", "again", "today"), 2))
+# Accented voices (data/voice_accents.json) are listened to with a larger
+# Whisper model, which copes better with accents. Same model = set it to the
+# value of MOSS_WHISPER_MODEL.
+SURVEY_ACCENT_WHISPER = os.environ.get("MOSS_SURVEY_ACCENT_WHISPER", "small.en").strip() or WHISPER_MODEL
+VOICE_ACCENTS_FILE = DATA_DIR / "voice_accents.json"
+_survey_whispers: dict = {}
+# the frequency list comes from the open web; keep these out of the reports
+_SURVEY_SKIP = {"fuck", "fucking", "fuckin", "fucked", "shit", "shitty", "bitch", "bitches", "cunt",
+                "dick", "dicks", "cock", "pussy", "tits", "slut", "whore", "nigga", "niggas", "nigger",
+                "faggot", "retard", "retarded", "porn", "nazi", "nazis", "rape", "raped", "suicide"}
 _SURVEY_FIX_TRIES = 6
 _survey_lock = threading.Lock()
 _survey_stop = threading.Event()
@@ -4260,7 +4274,7 @@ def _survey_pick_words(count: int, min_rank: int, max_rank: int) -> list:
     for rank, w in enumerate(top_n_list("en", max_rank), 1):
         if rank < min_rank or len(w) < 4 or not (w.isascii() and w.isalpha()):
             continue
-        if w in _RESPELL_SKIP or w in user_map or not pronouncing.phones_for_word(w):
+        if w in _RESPELL_SKIP or w in _SURVEY_SKIP or w in user_map or not pronouncing.phones_for_word(w):
             continue
         pool.append((w, rank))
     if len(pool) <= count:
@@ -4269,7 +4283,37 @@ def _survey_pick_words(count: int, min_rank: int, max_rank: int) -> list:
     return [pool[int(i * step)] for i in range(count)]
 
 
-def _survey_hear(speaker_id: int, text: str) -> list[str]:
+def _survey_accents() -> dict[int, str]:
+    """speaker_id -> "strong" | "mild", from data/voice_accents.json (by voice name)."""
+    try:
+        raw = json.loads(VOICE_ACCENTS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    by_name = {sp["name"].strip().lower(): sp["id"] for sp in SPEAKERS}
+    out = {}
+    for name, level in raw.items():
+        sid = by_name.get(str(name).strip().lower())
+        if sid is not None and level in ("strong", "mild"):
+            out[sid] = level
+    return out
+
+
+def _survey_transcribe(wav_bytes: bytes, model_name: str) -> list[str]:
+    if model_name == WHISPER_MODEL:
+        return _transcribed_words(wav_bytes)
+    with _whisper_lock:
+        if model_name not in _survey_whispers:
+            from faster_whisper import WhisperModel
+            t0 = time.time()
+            _survey_whispers[model_name] = WhisperModel(
+                model_name, device="cpu", compute_type="int8",
+                cpu_threads=_whisper_threads(), download_root=str(WHISPER_DIR))
+            print(f"[survey] Whisper {model_name} loaded in {time.time() - t0:.1f}s", flush=True)
+    segs, _ = _survey_whispers[model_name].transcribe(io.BytesIO(wav_bytes), beam_size=5)
+    return re.findall(r"[a-z']+", " ".join(sg.text for sg in segs).lower())
+
+
+def _survey_hear(speaker_id: int, text: str, model_name: str) -> list[str]:
     """Generate `text` in a voice and return the words Whisper hears. Retries
     a few times, so a preset reload or a one-off GPU error doesn't end the run."""
     req = TTSRequest(text=text, speaker_id=speaker_id)
@@ -4280,40 +4324,72 @@ def _survey_hear(speaker_id: int, text: str) -> list[str]:
         try:
             out = _synth_once(text, req, max(96, len(text) * 3 + 64), _default_audio_temperature,
                               DEFAULT_EMOTION_ID, DEFAULT_ENERGY)
-            return _transcribed_words(out["wav"])
+            return _survey_transcribe(out["wav"], model_name)
         except HTTPException as exc:
             last = exc
             time.sleep(5)
     raise RuntimeError(f"generation kept failing: {getattr(last, 'detail', last)}")
 
 
-def _survey_find_fix(speaker_id: int, word: str) -> tuple[Optional[str], list[str]]:
+def _survey_try(speaker_id: int, word: str, spelling: str, model_name: str) -> tuple[str, list[str]]:
+    """Say `spelling` in each test sentence. Returns (verdict, what was heard):
+    "ok"     heard as `word` in every sentence
+    "failed" at least one sentence was heard clearly with the wrong word
+    "unsure" not heard as `word`, but Whisper couldn't hear the sentence's own
+             words either, so it can't be trusted on this one"""
+    heard_all, clear_miss, garbled = [], False, False
+    for carrier, known, need in _SURVEY_CARRIERS:
+        h = _survey_hear(speaker_id, carrier.format(w=spelling), model_name)
+        if _survey_said(word, h):
+            continue
+        heard_all.append(" ".join(h))
+        if sum(1 for k in known if k in h) >= need:
+            clear_miss = True
+        else:
+            garbled = True
+    if not heard_all:
+        return "ok", []
+    return ("failed" if clear_miss else "unsure"), heard_all
+
+
+def _survey_find_fix(speaker_id: int, word: str, model_name: str) -> tuple[Optional[str], list[str]]:
     tried: list[str] = []
     for cand in _pron_candidates(word)[:_SURVEY_FIX_TRIES]:
         tried.append(cand)
-        if all(_survey_said(word, _survey_hear(speaker_id, c.format(w=cand))) for c in _SURVEY_CARRIERS):
+        if _survey_try(speaker_id, word, cand, model_name)[0] == "ok":
             return cand, tried
     return None, tried
 
 
-def _survey_test_group(speaker_id: int, group: list, fix: bool) -> list[dict]:
+def _survey_test_group(speaker_id: int, group: list, fix: bool, accent: Optional[str],
+                       model_name: str) -> list[dict]:
     text = ", ".join(w for w, _ in group)
-    heard = _survey_hear(speaker_id, text[:1].upper() + text[1:] + ".")
+    heard = _survey_hear(speaker_id, text[:1].upper() + text[1:] + ".", model_name)
     out = []
     for word, rank in group:
         rec = {"w": word, "v": speaker_id, "rank": rank, "screen": _survey_said(word, heard), "ok": True}
+        if accent:
+            rec["a"] = accent
         if not rec["screen"]:
-            misheard = []
-            for carrier in _SURVEY_CARRIERS:
-                h = _survey_hear(speaker_id, carrier.format(w=word))
+            # A word the list screen missed passes if ONE sentence hears it
+            # (the screen mishears a lot); it fails only if it is never heard.
+            verdict, misheard = "ok", []
+            for i in range(len(_SURVEY_CARRIERS)):
+                carrier, known, need = _SURVEY_CARRIERS[i]
+                h = _survey_hear(speaker_id, carrier.format(w=word), model_name)
                 if _survey_said(word, h):
+                    verdict = "ok"
                     break
                 misheard.append(" ".join(h))
-            else:
+                clear = sum(1 for k in known if k in h) >= need
+                verdict = "failed" if (clear or verdict == "failed") else "unsure"
+            if verdict != "ok":
                 rec["ok"] = False
                 rec["heard"] = misheard
-                if fix:
-                    rec["fix"], rec["tried"] = _survey_find_fix(speaker_id, word)
+                if verdict == "unsure":
+                    rec["unsure"] = True
+                elif fix:
+                    rec["fix"], rec["tried"] = _survey_find_fix(speaker_id, word, model_name)
         out.append(rec)
     return out
 
@@ -4339,8 +4415,10 @@ def _survey_run(name: str, cfg: dict) -> None:
         words = [tuple(w) for w in cfg["words"]]
         done = {(r["w"], r["v"]) for r in _survey_results(name)}
         prior = _survey_results(name)
+        accents = _survey_accents()
         st.update(total=len(words) * len(cfg["voices"]), done=len(done),
-                  failed=sum(1 for r in prior if not r["ok"]),
+                  failed=sum(1 for r in prior if not r["ok"] and not r.get("unsure")),
+                  unsure=sum(1 for r in prior if r.get("unsure")),
                   fixed=sum(1 for r in prior if r.get("fix")), session_done=0, started=time.time())
         print(f"[survey] '{name}': {len(words)} words x {len(cfg['voices'])} voices, "
               f"{len(done)} of {st['total']} already done", flush=True)
@@ -4348,14 +4426,19 @@ def _survey_run(name: str, cfg: dict) -> None:
             for sid in cfg["voices"]:
                 pending = [(w, r) for w, r in words if (w, sid) not in done]
                 st["voice"] = _speaker_name(sid)
+                accent = accents.get(sid)
+                model_name = SURVEY_ACCENT_WHISPER if accent else WHISPER_MODEL
+                st["accent"], st["whisper"] = accent, model_name
                 for i in range(0, len(pending), cfg["batch"]):
                     if _survey_stop.is_set():
                         raise InterruptedError
-                    for rec in _survey_test_group(sid, pending[i:i + cfg["batch"]], cfg["fix"]):
+                    for rec in _survey_test_group(sid, pending[i:i + cfg["batch"]], cfg["fix"],
+                                                  accent, model_name):
                         out.write(json.dumps(rec) + "\n")
                         st["done"] += 1
                         st["session_done"] += 1
-                        st["failed"] += 0 if rec["ok"] else 1
+                        st["failed"] += 0 if (rec["ok"] or rec.get("unsure")) else 1
+                        st["unsure"] += 1 if rec.get("unsure") else 0
                         st["fixed"] += 1 if rec.get("fix") else 0
                     out.flush()
                 if pending:
@@ -4379,9 +4462,10 @@ def _survey_summary(name: str) -> Optional[dict]:
     def tally(key):
         groups: dict = {}
         for r in rows:
-            g = groups.setdefault(key(r), {"tested": 0, "failed": 0, "fixed": 0})
+            g = groups.setdefault(key(r), {"tested": 0, "failed": 0, "unsure": 0, "fixed": 0})
             g["tested"] += 1
-            g["failed"] += 0 if r["ok"] else 1
+            g["failed"] += 0 if (r["ok"] or r.get("unsure")) else 1
+            g["unsure"] += 1 if r.get("unsure") else 0
             g["fixed"] += 1 if r.get("fix") else 0
         return groups
     def band(r):
@@ -4392,10 +4476,14 @@ def _survey_summary(name: str) -> Optional[dict]:
     voices = tally(lambda r: r["v"])
     return {
         "tested": len(rows),
-        "failed": sum(1 for r in rows if not r["ok"]),
+        "failed": sum(1 for r in rows if not r["ok"] and not r.get("unsure")),
+        "unsure": sum(1 for r in rows if r.get("unsure")),
         "fixed": sum(1 for r in rows if r.get("fix")),
+        "by_accent": [{"accent": a, **g} for a, g in sorted(
+            tally(lambda r: {"strong": "strong accent", "mild": "mild accent"}.get(r.get("a"), "no accent")).items())],
         "screen_false_alarms": sum(1 for r in rows if r["ok"] and not r["screen"]),
-        "by_voice": sorted(({"voice": _speaker_name(v), "speaker_id": v, **g} for v, g in voices.items()),
+        "by_voice": sorted(({"voice": _speaker_name(v), "speaker_id": v,
+                             "accent": _survey_accents().get(v), **g} for v, g in voices.items()),
                            key=lambda g: -g["failed"] / max(1, g["tested"])),
         "by_band": [{"band": b, **g} for b, g in sorted(tally(band).items())],
     }
@@ -4482,12 +4570,13 @@ def pron_survey_report(name: str = "pilot"):
         raise HTTPException(404, f"no results for survey '{name}'")
     buf = io.StringIO()
     wr = csv.writer(buf)
-    wr.writerow(["word", "frequency_rank", "voice", "speaker_id", "result", "passed_first_screen",
-                 "fix", "respellings_tried", "whisper_heard"])
+    wr.writerow(["word", "frequency_rank", "voice", "speaker_id", "accent", "result", "passed_first_screen",
+                 "fix", "fix_needs_listening", "respellings_tried", "whisper_heard"])
     for r in rows:
-        wr.writerow([r["w"], r.get("rank") or "", _speaker_name(r["v"]), r["v"],
-                     "ok" if r["ok"] else ("fixed" if r.get("fix") else "failed"),
+        wr.writerow([r["w"], r.get("rank") or "", _speaker_name(r["v"]), r["v"], r.get("a") or "",
+                     "ok" if r["ok"] else "unsure" if r.get("unsure") else ("fixed" if r.get("fix") else "failed"),
                      "yes" if r["screen"] else "no", r.get("fix") or "",
+                     "yes" if (r.get("fix") and r.get("a") == "strong") else "",
                      " ".join(r.get("tried") or []), " | ".join(r.get("heard") or [])])
     return Response(buf.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="pron_survey_{name}.csv"'})
@@ -4506,7 +4595,7 @@ async function svPoll(){
     if(!j.available) t='Not available: the pronouncing / wordfreq packages are missing.';
     else if(s.running){ wait=5000;
       t='running "'+s.name+'": '+(s.done||0)+' of '+(s.total||'?')+' tests, '+(s.failed||0)+' failed, '+(s.fixed||0)+' fixed'
-        +(s.voice?' | voice: '+s.voice:'')+(s.tests_per_min?' | '+s.tests_per_min+' tests/min':'')
+        +(s.unsure?', '+s.unsure+' unsure':'')+(s.voice?' | voice: '+s.voice+(s.accent?' ('+s.accent+' accent, Whisper '+s.whisper+')':''):'')+(s.tests_per_min?' | '+s.tests_per_min+' tests/min':'')
         +(s.eta_sec!=null?' | about '+svDur(s.eta_sec)+' left':''); }
     else if(s.error) t='stopped on an error: '+s.error+' (Start resumes)';
     else if(s.finished) t='"'+s.name+'" finished.';
@@ -4516,16 +4605,18 @@ async function svPoll(){
     if(sm){
       const pct=(a,b)=>(b?(100*a/b).toFixed(1):'0')+'%';
       out='"'+j.name+'": '+sm.tested+' tested, '+sm.failed+' failed ('+pct(sm.failed,sm.tested)+'), '+sm.fixed
-        +' of those fixed by a respelling. '+sm.screen_false_alarms+' list-screen false alarms.\\n';
+        +' of those fixed by a respelling, '+sm.unsure+' unsure (Whisper could not hear the voice). '
+        +sm.screen_false_alarms+' list-screen false alarms.\\n';
+      out+='By accent: '+sm.by_accent.map(a=>a.accent+' '+pct(a.failed,a.tested)+' failed, '+pct(a.unsure,a.tested)+' unsure ('+a.tested+' tested)').join(' | ')+'\\n';
       out+='By word frequency: '+sm.by_band.map(b=>b.band+' '+pct(b.failed,b.tested)).join(' | ')+'\\n';
-      out+='Worst voices: '+sm.by_voice.slice(0,8).map(v=>v.voice+' '+pct(v.failed,v.tested)+' ('+v.failed+'/'+v.tested+')').join(', ');
+      out+='Worst voices: '+sm.by_voice.slice(0,8).map(v=>v.voice+(v.accent?'*':'')+' '+pct(v.failed,v.tested)+' ('+v.failed+'/'+v.tested+')').join(', ');
     }
     $('svsum').textContent=out;
   }catch(e){ $('svstat').textContent='survey status unavailable: '+e; }
   setTimeout(svPoll,wait);
 }
 async function svStart(){
-  const body={name:$('svname').value.trim()||'pilot',count:+$('svcount').value||500};
+  const body={name:$('svname').value.trim()||'pilot',count:+$('svcount').value||200};
   const r=await adminFetch('/pron_survey/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json();
   $('svstat').textContent=r.ok?((j.resumed?'resumed "':'started "')+j.started+'": '+j.words+' words x '+j.voices+' voices'):('error: '+(j.detail||r.status));

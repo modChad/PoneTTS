@@ -1,0 +1,17 @@
+{
+ "_about": "Voices with an accent, for the pronunciation survey only (normal speech is not affected). strong = the sounds genuinely differ from standard American; mild = different vowels but standard words. Accented voices are checked with a larger Whisper model, reported separately, and fixes found for strong accents are flagged for listening rather than trusted. Voices not listed are treated as unaccented. Keys are voice names as shown in the web page.",
+ "Apple Bloom": "strong",
+ "Applejack": "strong",
+ "Big Mac": "strong",
+ "Granny Smith": "strong",
+ "Goldie Delicious": "strong",
+ "Engineer": "strong",
+ "Zecora": "strong",
+ "Demo": "strong",
+ "Heavy": "strong",
+ "Medic": "strong",
+ "Spy": "strong",
+ "Rarity": "mild",
+ "Sniper": "mild",
+ "Scout": "mild"
+}
