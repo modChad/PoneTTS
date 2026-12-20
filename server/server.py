@@ -3062,6 +3062,8 @@ button.stop{{background:#fbe9e9;border:1px solid #d99}} button.small{{flex:0 0 a
 <div class=box id=svbox><div class=row><strong style="flex:1">Pronunciation survey</strong>
 <input id=svname value=pilot title="Survey name. An existing name resumes that survey." style="width:7em;flex:0 0 auto;font-size:14px;padding:4px">
 <input id=svcount type=number value=200 min=1 title="How many words to test (new surveys only)" style="width:6em;flex:0 0 auto;font-size:14px;padding:4px">
+<label style="font-weight:400;font-size:13px;flex:0 0 auto" title="Words tested together in one generation. Smaller = fewer false alarms, more generations.">group <input id=svbatch type=number value=4 min=1 max=12 style="width:3.5em;font-size:14px;padding:4px"></label>
+<label style="font-weight:400;font-size:13px;flex:0 0 auto" title="Also search for a respelling that fixes each failed word. Much slower: up to 12 extra generations per failure. Off = only find out which words fail."><input id=svfix type=checkbox style="width:auto;margin:0 4px"> find fixes</label>
 <button class=small onclick=svStart() title="Tests words in every voice with Whisper and looks for respellings that fix the failures. Takes hours; progress is saved, so it can be stopped and resumed.">Start / resume</button>
 <button class="small stop" onclick=svStop()>Stop</button>
 <a id=svrep href="/pron_survey/report" style="font-size:13px;flex:0 0 auto">report (CSV)</a></div>
@@ -4235,7 +4237,7 @@ SURVEY_ACCENT_WHISPER = os.environ.get("MOSS_SURVEY_ACCENT_WHISPER", "small.en")
 VOICE_ACCENTS_FILE = DATA_DIR / "voice_accents.json"
 _survey_whispers: dict = {}
 # the frequency list comes from the open web; keep these out of the reports
-_SURVEY_SKIP = {"fuck", "fucking", "fuckin", "fucked", "shit", "shitty", "bitch", "bitches", "cunt",
+_SURVEY_SKIP = {"ass", "asshole", "assholes", "fuck", "fucking", "fuckin", "fucked", "shit", "shitty", "bitch", "bitches", "cunt",
                 "dick", "dicks", "cock", "pussy", "tits", "slut", "whore", "nigga", "niggas", "nigger",
                 "faggot", "retard", "retarded", "porn", "nazi", "nazis", "rape", "raped", "suicide"}
 _SURVEY_FIX_TRIES = 6
@@ -4283,6 +4285,41 @@ def _survey_pick_words(count: int, min_rank: int, max_rank: int) -> list:
     return [pool[int(i * step)] for i in range(count)]
 
 
+class _SurveyGenError(RuntimeError):
+    """A test could not be generated even after retries (usually GPU memory)."""
+
+
+_SURVEY_MAX_RECOVERIES = 5        # model reloads per run before the survey gives up
+_SURVEY_RECOVERY_WINDOW = 400     # a second failure within this many tests moves the vocoder to the CPU
+
+
+def _survey_recover(st: dict, reason: str) -> None:
+    """Reload the model so an unattended run survives a GPU memory error.
+    The first reload keeps the settings (it clears whatever built up in VRAM).
+    If the error comes back soon after, the vocoder is moved to the CPU, which
+    removes its share of VRAM for the rest of this server run."""
+    st["recoveries"] = st.get("recoveries", 0) + 1
+    if st["recoveries"] > _SURVEY_MAX_RECOVERIES:
+        raise RuntimeError(f"{reason} (gave up after {_SURVEY_MAX_RECOVERIES} model reloads)")
+    soon = st["done"] - st.get("last_recovery_at", -10**9) < _SURVEY_RECOVERY_WINDOW
+    st["last_recovery_at"] = st["done"]
+    to_cpu = soon and os.environ.get("MOSS_DECODER_RUNTIME") != "onnx_cpu"
+    if to_cpu:
+        os.environ["MOSS_DECODER_RUNTIME"] = "onnx_cpu"
+    st["note"] = (f"recovering from an error (reload {st['recoveries']} of {_SURVEY_MAX_RECOVERIES}"
+                  + (", vocoder moved to the CPU" if to_cpu else "") + f"): {reason}")
+    print(f"[survey] {st['note']}", flush=True)
+    with _reload_lock:
+        if _reload_state["busy"]:
+            raise RuntimeError("a preset reload is already running")
+        _reload_state.update(busy=True, target=_active_preset, error=None)
+    _reload_worker(_active_preset)          # blocks until the model is loaded and warmed up
+    if _runner is None:
+        raise RuntimeError(f"model reload failed: {_reload_state.get('error')}")
+    st["note"] = f"recovered from an error {st['recoveries']} time(s)" + (
+        "; vocoder now on the CPU" if os.environ.get("MOSS_DECODER_RUNTIME") == "onnx_cpu" else "")
+
+
 def _survey_accents() -> dict[int, str]:
     """speaker_id -> "strong" | "mild", from data/voice_accents.json (by voice name)."""
     try:
@@ -4328,7 +4365,7 @@ def _survey_hear(speaker_id: int, text: str, model_name: str) -> list[str]:
         except HTTPException as exc:
             last = exc
             time.sleep(5)
-    raise RuntimeError(f"generation kept failing: {getattr(last, 'detail', last)}")
+    raise _SurveyGenError(f"generation kept failing: {getattr(last, 'detail', last)}")
 
 
 def _survey_try(speaker_id: int, word: str, spelling: str, model_name: str) -> tuple[str, list[str]]:
@@ -4432,8 +4469,14 @@ def _survey_run(name: str, cfg: dict) -> None:
                 for i in range(0, len(pending), cfg["batch"]):
                     if _survey_stop.is_set():
                         raise InterruptedError
-                    for rec in _survey_test_group(sid, pending[i:i + cfg["batch"]], cfg["fix"],
-                                                  accent, model_name):
+                    while True:
+                        try:
+                            recs = _survey_test_group(sid, pending[i:i + cfg["batch"]], cfg["fix"],
+                                                      accent, model_name)
+                            break
+                        except _SurveyGenError as exc:
+                            _survey_recover(st, str(exc))     # reloads the model, then this group is retried
+                    for rec in recs:
                         out.write(json.dumps(rec) + "\n")
                         st["done"] += 1
                         st["session_done"] += 1
@@ -4521,12 +4564,20 @@ def pron_survey_start(request: Request, payload: dict = Body(default={})):
         resumed = cfg_file.exists()
         if resumed:
             cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            try:
+                if "fix" in payload:
+                    cfg["fix"] = bool(payload["fix"])
+                if "batch" in payload:
+                    cfg["batch"] = max(1, min(12, int(payload["batch"])))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "batch must be a number")
+            cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
         else:
             try:
                 count = max(1, min(50000, int(payload.get("count", 500))))
                 min_rank = max(1, int(payload.get("min_rank", 1500)))
                 max_rank = max(min_rank + 1, min(300000, int(payload.get("max_rank", 25000))))
-                batch = max(1, min(12, int(payload.get("batch", 8))))
+                batch = max(1, min(12, int(payload.get("batch", 4))))
                 voices = [int(v) for v in (payload.get("voices") or sorted(SPEAKER_IDS))]
             except (TypeError, ValueError):
                 raise HTTPException(400, "count, min_rank, max_rank, batch and voices must be numbers")
@@ -4541,7 +4592,7 @@ def pron_survey_start(request: Request, payload: dict = Body(default={})):
                 words = _survey_pick_words(count, min_rank, max_rank)
             if not words:
                 raise HTTPException(400, "no usable words")
-            cfg = {"words": words, "voices": voices, "batch": batch, "fix": bool(payload.get("fix", True)),
+            cfg = {"words": words, "voices": voices, "batch": batch, "fix": bool(payload.get("fix", False)),
                    "created": datetime.now().isoformat(timespec="seconds"), "whisper": WHISPER_MODEL,
                    "preset": _active_preset}
             folder.mkdir(parents=True, exist_ok=True)
@@ -4551,7 +4602,8 @@ def pron_survey_start(request: Request, payload: dict = Body(default={})):
         _survey_status.update(running=True, name=name, error=None, finished=False)
         _survey_thread = threading.Thread(target=_survey_run, args=(name, cfg), daemon=True)
         _survey_thread.start()
-    return {"started": name, "resumed": resumed, "words": len(cfg["words"]), "voices": len(cfg["voices"])}
+    return {"started": name, "resumed": resumed, "words": len(cfg["words"]), "voices": len(cfg["voices"]),
+            "fix": cfg["fix"], "batch": cfg["batch"]}
 
 
 @app.post("/pron_survey/stop")
@@ -4596,7 +4648,7 @@ async function svPoll(){
     else if(s.running){ wait=5000;
       t='running "'+s.name+'": '+(s.done||0)+' of '+(s.total||'?')+' tests, '+(s.failed||0)+' failed, '+(s.fixed||0)+' fixed'
         +(s.unsure?', '+s.unsure+' unsure':'')+(s.voice?' | voice: '+s.voice+(s.accent?' ('+s.accent+' accent, Whisper '+s.whisper+')':''):'')+(s.tests_per_min?' | '+s.tests_per_min+' tests/min':'')
-        +(s.eta_sec!=null?' | about '+svDur(s.eta_sec)+' left':''); }
+        +(s.eta_sec!=null?' | about '+svDur(s.eta_sec)+' left':'')+(s.note?' | '+s.note:''); }
     else if(s.error) t='stopped on an error: '+s.error+' (Start resumes)';
     else if(s.finished) t='"'+s.name+'" finished.';
     else t=sm?'not running (Start resumes "'+j.name+'")':'not started';
@@ -4616,10 +4668,11 @@ async function svPoll(){
   setTimeout(svPoll,wait);
 }
 async function svStart(){
-  const body={name:$('svname').value.trim()||'pilot',count:+$('svcount').value||200};
+  const body={name:$('svname').value.trim()||'pilot',count:+$('svcount').value||200,
+              batch:+$('svbatch').value||4,fix:$('svfix').checked};
   const r=await adminFetch('/pron_survey/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json();
-  $('svstat').textContent=r.ok?((j.resumed?'resumed "':'started "')+j.started+'": '+j.words+' words x '+j.voices+' voices'):('error: '+(j.detail||r.status));
+  $('svstat').textContent=r.ok?((j.resumed?'resumed "':'started "')+j.started+'": '+j.words+' words x '+j.voices+' voices, groups of '+j.batch+', find fixes '+(j.fix?'on':'off')):('error: '+(j.detail||r.status));
 }
 async function svStop(){
   const r=await adminFetch('/pron_survey/stop',{method:'POST'});
