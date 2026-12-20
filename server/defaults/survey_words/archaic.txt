@@ -1,0 +1,46 @@
+# Old-fashioned words (Luna's way of speaking) plus a few short pony words
+# that the "show" survey found the voices getting wrong. Meant for a run with
+# "find fixes" on, to look for respellings that work.
+#
+# Line format:
+#   word                    just test it
+#   word > try1 try2        respellings to try first if the word fails
+#   word ~ heard1 heard2    also count these hearings as correct (for words
+#                           Whisper spells differently when said right)
+# Both can be on one line. The respellings here are guesses to be tested.
+
+thee > thea theee dhee thie
+thou > thow thaow
+thy > thye dhy thigh
+thine > thyne thighn
+ye > yee
+hath > hahth haath hathh
+hast > hasst hahst hazt
+shalt > shallt shahlt shault
+doth > duth dutth
+dost ~ dust
+wilt
+art
+twas > twuz twoz twahz
+tis > tiz tizz
+whence > wence whense hwence
+wherefore
+hither
+thither > thihther
+henceforth > hence forth
+verily
+prithee ~ prithy > prithy prithhee
+forsooth
+mayhap > mayhapp
+nay
+aye
+alas > uhlass alass ahlas
+behold
+vow > vaow vowe
+oath > oathe ohth
+decree > dihcree deecree
+
+colt > kolt coalt
+foal > fole fohl
+mare > mair mayr
+muzzle > muzzel muhzzle

@@ -4246,12 +4246,14 @@ _survey_whispers: dict = {}
 _SURVEY_SKIP = {"ass", "asshole", "assholes", "fuck", "fucking", "fuckin", "fucked", "shit", "shitty", "bitch", "bitches", "cunt",
                 "dick", "dicks", "cock", "pussy", "tits", "slut", "whore", "nigga", "niggas", "nigger",
                 "faggot", "retard", "retarded", "porn", "nazi", "nazis", "rape", "raped", "suicide"}
-_SURVEY_FIX_TRIES = 6
+_SURVEY_FIX_TRIES = 8
 _survey_lock = threading.Lock()
 _survey_stop = threading.Event()
 _survey_thread: Optional[threading.Thread] = None
 _survey_status: dict = {"running": False, "name": None, "error": None}
 _survey_phones: dict[str, tuple] = {}
+_survey_cands: dict = {}      # word -> respellings to try first (from the word-list file of the running survey)
+_survey_accept: dict = {}     # word -> hearings that also count as correct
 
 
 def _survey_phone_key(pron: str) -> str:
@@ -4277,7 +4279,7 @@ def _survey_said(word: str, heard: list[str]) -> bool:
     - for words of five letters or more, a close spelling match.
     Short words get no fuzzy matching: "the" is one letter from "thee" and a
     different word."""
-    if word in heard:
+    if word in heard or any(a in heard for a in _survey_accept.get(word, ())):
         return True
     target = _survey_sounds(word)[0]
     if target and any(_survey_sounds(h)[1] in target for h in heard):
@@ -4304,15 +4306,34 @@ def _survey_spell_numbers(text: str) -> str:
     return re.sub(r"(\d+)(st|nd|rd|th)?", repl, text.replace(",", ""))
 
 
-def _survey_word_file(name: str) -> list:
-    """Words from defaults/survey_words/<name>.txt (letters only, # = note)."""
+def _survey_word_file(name: str) -> tuple[list, dict, dict]:
+    """defaults/survey_words/<name>.txt -> (words, respellings to try, accepted
+    hearings). A plain line lists words; "word > a b" names respellings to try
+    first when the word fails; "word ~ a b" names hearings that also count as
+    correct. # starts a note."""
     path = DEFAULTS_DIR / "survey_words" / f"{_slug(name, 40)}.txt"
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         have = sorted(f.stem for f in (DEFAULTS_DIR / "survey_words").glob("*.txt"))
         raise HTTPException(400, f"no word list file '{name}'; available: {', '.join(have) or 'none'}")
-    return [w for line in lines for w in line.split("#", 1)[0].split()]
+    words, cands, accept = [], {}, {}
+    for line in lines:
+        line = line.split("#", 1)[0].strip().lower()
+        if not line:
+            continue
+        if ">" not in line and "~" not in line:
+            words += line.split()
+            continue
+        m = re.match(r"([a-z]+)\s*(.*)", line)
+        if not m:
+            continue
+        word = m.group(1)
+        words.append(word)
+        for mark, body in re.findall(r"([>~])([^>~]*)", m.group(2)):
+            items = [x for x in body.split() if x.isascii() and x.isalpha()]
+            (cands if mark == ">" else accept).setdefault(word, []).extend(items)
+    return words, cands, accept
 
 
 def _survey_clean_words(raw) -> list:
@@ -4453,7 +4474,8 @@ def _survey_try(speaker_id: int, word: str, spelling: str, model_name: str) -> t
 
 def _survey_find_fix(speaker_id: int, word: str, model_name: str) -> tuple[Optional[str], list[str]]:
     tried: list[str] = []
-    for cand in _pron_candidates(word)[:_SURVEY_FIX_TRIES]:
+    cands = [c for c in dict.fromkeys(list(_survey_cands.get(word, ())) + _pron_candidates(word)) if c != word]
+    for cand in cands[:_SURVEY_FIX_TRIES]:
         tried.append(cand)
         if _survey_try(speaker_id, word, cand, model_name)[0] == "ok":
             return cand, tried
@@ -4515,6 +4537,8 @@ def _survey_run(name: str, cfg: dict) -> None:
         done = {(r["w"], r["v"]) for r in _survey_results(name)}
         prior = _survey_results(name)
         accents = _survey_accents()
+        global _survey_cands, _survey_accept
+        _survey_cands, _survey_accept = cfg.get("cands") or {}, cfg.get("accept") or {}
         st.update(total=len(words) * len(cfg["voices"]), done=len(done),
                   failed=sum(1 for r in prior if not r["ok"] and not r.get("unsure")),
                   unsure=sum(1 for r in prior if r.get("unsure")),
@@ -4671,7 +4695,8 @@ def pron_survey_start(request: Request, payload: dict = Body(default={})):
                 except (OSError, ValueError, KeyError):
                     raise HTTPException(400, f"no survey named '{words_from}' to copy the word list from")
             elif payload.get("words_file"):
-                words = _survey_clean_words(_survey_word_file(str(payload["words_file"])))
+                file_words, file_cands, file_accept = _survey_word_file(str(payload["words_file"]))
+                words = _survey_clean_words(file_words)
             elif own:
                 words = _survey_clean_words(own)
             else:
@@ -4681,6 +4706,8 @@ def pron_survey_start(request: Request, payload: dict = Body(default={})):
             cfg = {"words": words, "voices": voices, "batch": batch, "fix": bool(payload.get("fix", False)),
                    "created": datetime.now().isoformat(timespec="seconds"), "whisper": WHISPER_MODEL,
                    "preset": _active_preset}
+            if payload.get("words_file") and not words_from:
+                cfg["cands"], cfg["accept"] = file_cands, file_accept
             folder.mkdir(parents=True, exist_ok=True)
             cfg_file.write_text(json.dumps(cfg), encoding="utf-8")
         _survey_stop.clear()

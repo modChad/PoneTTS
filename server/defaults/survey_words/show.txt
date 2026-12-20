@@ -2,6 +2,8 @@
 # in pony games, instead of rare words from the web at large.
 # One word per line (or several separated by spaces). Lines starting with #
 # are notes. Single words only, letters only. Add or remove freely.
+# A line can also be:  word ~ heard1 heard2   (hearings to count as correct)
+#                 or:  word > try1 try2       (respellings to try if it fails)
 # Use it with SURVEY_WORDS_FILE = "show" in the Colab notebook, or type "show"
 # in the "word list file" box on the web page.
 
@@ -17,7 +19,8 @@ princess prince royal highness majesty kingdom empire castle throne
 wonderbolt wonderbolts cloud rainbow weather
 
 # --- places ---
-equestria canterlot ponyville cloudsdale manehattan appleloosa
+equestria canterlot ponyville cloudsdale manehattan
+appleloosa ~ appaloosa apaloosa
 everfree orchard boutique library bakery schoolhouse tartarus
 
 # --- characters (single names) ---
@@ -28,9 +31,10 @@ shining armor sunset shimmer thorax cheerilee maud granny
 derpy fleur lyra octavia vinyl
 
 # --- old-fashioned speech (Luna and friends) ---
-thee thou thy thine ye hath doth art shalt wilt hast dost
+thee thou thy thine ye hath doth art shalt wilt hast
 verily prithee forsooth henceforth hither thither whence wherefore
 nay aye behold alas mayhap tis twas
+dost ~ dust
 subjects decree banish summon vow oath
 
 # --- magic and adventure ---
