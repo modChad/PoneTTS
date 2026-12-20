@@ -1,0 +1,56 @@
+# Word list for the pronunciation survey: words that come up in the show and
+# in pony games, instead of rare words from the web at large.
+# One word per line (or several separated by spaces). Lines starting with #
+# are notes. Single words only, letters only. Add or remove freely.
+# Use it with SURVEY_WORDS_FILE = "show" in the Colab notebook, or type "show"
+# in the "word list file" box on the web page.
+
+# --- pony world ---
+pony ponies everypony anypony somepony nopony
+filly fillies colt colts foal mare mares stallion stallions
+unicorn unicorns pegasus pegasi alicorn alicorns
+dragon dragons griffon griffons changeling changelings
+zebra yak hippogriff timberwolf timberwolves manticore hydra
+cutie mark hoof hooves mane tail wings horn muzzle
+harmony friendship magic magical element elements
+princess prince royal highness majesty kingdom empire castle throne
+wonderbolt wonderbolts cloud rainbow weather
+
+# --- places ---
+equestria canterlot ponyville cloudsdale manehattan appleloosa
+everfree orchard boutique library bakery schoolhouse tartarus
+
+# --- characters (single names) ---
+twilight sparkle rarity fluttershy applejack pinkie rainbow dash spike
+celestia luna cadance discord starlight glimmer trixie zecora
+chrysalis tirek sombra scootaloo sweetie belle bloom
+shining armor sunset shimmer thorax cheerilee maud granny
+derpy fleur lyra octavia vinyl
+
+# --- old-fashioned speech (Luna and friends) ---
+thee thou thy thine ye hath doth art shalt wilt hast dost
+verily prithee forsooth henceforth hither thither whence wherefore
+nay aye behold alas mayhap tis twas
+subjects decree banish summon vow oath
+
+# --- magic and adventure ---
+spell spells enchant enchanted potion curse cursed amulet crystal crystals
+scroll quest adventure treasure ancient legend prophecy destiny
+teleport levitate transform vanish shield
+villain monster creature guardian wizard sorcerer
+
+# --- everyday pony life ---
+apple apples cider cupcake cupcakes muffin party balloon
+dress fabric gem gems fashion elegant fabulous
+animals bunny butterfly gentle kindness
+farm barn harvest orchard chores
+books study studying friendship letter lesson
+race flying fastest awesome loyalty
+giggle laughter surprise celebrate
+generosity honesty
+
+# --- feelings and talk ---
+adorable wonderful terrible horrible marvelous splendid dreadful
+darling sugarcube absolutely positively certainly
+sorry apologize forgive promise believe
+worried nervous frightened excited delighted embarrassed

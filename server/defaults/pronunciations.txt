@@ -26,3 +26,13 @@ beg = behg
 colonel = kernel
 # Add words here as you catch the model saying them wrong. Spell what you HEAR,
 # as one word where you can, e.g.:   genre = zhonra      hyperbole = hyperbuhlee
+
+# Found by the pronunciation survey (December 2026): each of these was
+# mispronounced by most of the main voices and heard correctly with the
+# respelling, for at least two voices. Delete any that sound wrong to you.
+institutes = instittutes
+pokemon = pokkemon
+boise = boyzee
+layouts = layowts
+equilibrium = equillibrium
+adelaide = adahlaid

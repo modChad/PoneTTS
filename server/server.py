@@ -1746,8 +1746,11 @@ def _synth_once(text: str, req: TTSRequest, mnt: int, temp: float,
             _stat("vocoder_sec", float(result.get("decode_sec", 0) or 0))
             _gen_tok = int(result.get("generated_tokens", 0) or 0)
             t_check = time.time()
-            audio, gen_failed = _loop_guard_trim(audio, text, _runner.sample_rate,
-                                                 _gen_tok >= mnt - 2)
+            if getattr(_tl, "quiet", False):
+                gen_failed = False      # survey clips: a garbled word list isn't a repeated line; don't trim it
+            else:
+                audio, gen_failed = _loop_guard_trim(audio, text, _runner.sample_rate,
+                                                     _gen_tok >= mnt - 2)
             _stat("check_sec", time.time() - t_check)
             if req.trim_silence:
                 audio = shorten_silences(
@@ -3063,6 +3066,7 @@ button.stop{{background:#fbe9e9;border:1px solid #d99}} button.small{{flex:0 0 a
 <input id=svname value=pilot title="Survey name. An existing name resumes that survey." style="width:7em;flex:0 0 auto;font-size:14px;padding:4px">
 <input id=svcount type=number value=200 min=1 title="How many words to test (new surveys only)" style="width:6em;flex:0 0 auto;font-size:14px;padding:4px">
 </div><div class=row><input id=svvoices placeholder="voices: all, or e.g. Twilight, Rarity, Rainbow" title="Which voices to test (new surveys only): names or ids, separated by commas. Empty = all voices." style="flex:2;font-size:14px;padding:4px">
+<input id=svfile placeholder="word list file (e.g. show)" title="New surveys only: test the words in server/defaults/survey_words/NAME.txt instead of a list picked by frequency." style="flex:1;font-size:14px;padding:4px">
 <input id=svfrom placeholder="same words as (survey name)" title="New surveys only: copy the exact word list of an earlier survey, so the results can be compared word for word. Empty = pick a fresh list." style="flex:1;font-size:14px;padding:4px">
 <label style="font-weight:400;font-size:13px;flex:0 0 auto" title="Words tested together in one generation. Smaller = fewer false alarms, more generations.">group <input id=svbatch type=number value=4 min=1 max=12 style="width:3.5em;font-size:14px;padding:4px"></label>
 <label style="font-weight:400;font-size:13px;flex:0 0 auto" title="Also search for a respelling that fixes each failed word. Much slower: up to 12 extra generations per failure. Off = only find out which words fail."><input id=svfix type=checkbox style="width:auto;margin:0 4px"> find fixes</label>
@@ -4247,24 +4251,77 @@ _survey_lock = threading.Lock()
 _survey_stop = threading.Event()
 _survey_thread: Optional[threading.Thread] = None
 _survey_status: dict = {"running": False, "name": None, "error": None}
-_survey_phones: dict[str, frozenset] = {}
+_survey_phones: dict[str, tuple] = {}
 
 
-def _survey_sounds(word: str) -> frozenset:
-    """Every CMU pronunciation of `word`, stress marks dropped."""
+def _survey_phone_key(pron: str) -> str:
+    """A CMU pronunciation with stress dropped and the unstressed short
+    vowels merged, so "farrell" (F EH1 R IH0 L) equals "feral" (F EH1 R AH0 L)
+    while "pin" and "pun" (stressed vowels) stay different."""
+    return " ".join("@" if ph in ("AH0", "IH0", "EH0", "UH0") else ph.rstrip("012") for ph in pron.split())
+
+
+def _survey_sounds(word: str) -> tuple:
+    """(every pronunciation of `word`, its first / most usual one)."""
     if word not in _survey_phones:
-        _survey_phones[word] = frozenset(
-            " ".join(ph.rstrip("012") for ph in pr.split()) for pr in pronouncing.phones_for_word(word))
+        prons = [_survey_phone_key(pr) for pr in pronouncing.phones_for_word(word)]
+        _survey_phones[word] = (frozenset(prons), prons[0] if prons else None)
     return _survey_phones[word]
 
 
 def _survey_said(word: str, heard: list[str]) -> bool:
-    """Did Whisper hear `word`? Close spelling match, or a homophone
-    (Whisper writing "night" for "knight" is not a mispronunciation)."""
-    if _heard_ok(word, heard):
+    """Did Whisper hear `word`?
+    - the same spelling, or
+    - a word that is usually pronounced the same ("night" for "knight";
+      but NOT "the" for "thee": only the heard word's usual pronunciation counts), or
+    - for words of five letters or more, a close spelling match.
+    Short words get no fuzzy matching: "the" is one letter from "thee" and a
+    different word."""
+    if word in heard:
         return True
-    target = _survey_sounds(word)
-    return bool(target) and any(target & _survey_sounds(h) for h in heard)
+    target = _survey_sounds(word)[0]
+    if target and any(_survey_sounds(h)[1] in target for h in heard):
+        return True
+    return len(word) >= 5 and _heard_ok(word, heard)
+
+
+_SURVEY_ORDINALS = {"one": "first", "two": "second", "three": "third", "five": "fifth", "eight": "eighth",
+                    "nine": "ninth", "twelve": "twelfth"}
+
+
+def _survey_spell_numbers(text: str) -> str:
+    """Whisper writes "19" and "10th"; turn them back into words so a number
+    word under test isn't lost ("nineteen", "tenth")."""
+    def repl(m: re.Match) -> str:
+        words = _int_to_words(int(m.group(1))) if len(m.group(1)) <= 12 else None
+        if not words:
+            return " "
+        if m.group(2):                       # ordinal: change the last word
+            head, _, last = words.rpartition(" ")
+            last = _SURVEY_ORDINALS.get(last) or (last[:-1] + "ieth" if last.endswith("y") else last + "th")
+            words = (head + " " + last).strip()
+        return " " + words + " "
+    return re.sub(r"(\d+)(st|nd|rd|th)?", repl, text.replace(",", ""))
+
+
+def _survey_word_file(name: str) -> list:
+    """Words from defaults/survey_words/<name>.txt (letters only, # = note)."""
+    path = DEFAULTS_DIR / "survey_words" / f"{_slug(name, 40)}.txt"
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        have = sorted(f.stem for f in (DEFAULTS_DIR / "survey_words").glob("*.txt"))
+        raise HTTPException(400, f"no word list file '{name}'; available: {', '.join(have) or 'none'}")
+    return [w for line in lines for w in line.split("#", 1)[0].split()]
+
+
+def _survey_clean_words(raw) -> list:
+    """A user's own words (a list, or text split on spaces / commas / new
+    lines) as [(word, 0), ...]: lower case, letters only, no repeats."""
+    if isinstance(raw, str):
+        raw = re.split(r"[\s,;]+", raw)
+    words = dict.fromkeys(str(x).strip().lower() for x in raw)
+    return [(w, 0) for w in words if w and w.isascii() and w.isalpha()]
 
 
 def _survey_pick_words(count: int, min_rank: int, max_rank: int) -> list:
@@ -4339,17 +4396,20 @@ def _survey_accents() -> dict[int, str]:
 
 def _survey_transcribe(wav_bytes: bytes, model_name: str) -> list[str]:
     if model_name == WHISPER_MODEL:
-        return _transcribed_words(wav_bytes)
-    with _whisper_lock:
-        if model_name not in _survey_whispers:
-            from faster_whisper import WhisperModel
-            t0 = time.time()
-            _survey_whispers[model_name] = WhisperModel(
-                model_name, device="cpu", compute_type="int8",
-                cpu_threads=_whisper_threads(), download_root=str(WHISPER_DIR))
-            print(f"[survey] Whisper {model_name} loaded in {time.time() - t0:.1f}s", flush=True)
-    segs, _ = _survey_whispers[model_name].transcribe(io.BytesIO(wav_bytes), beam_size=5)
-    return re.findall(r"[a-z']+", " ".join(sg.text for sg in segs).lower())
+        model = _get_whisper()
+    else:
+        with _whisper_lock:
+            if model_name not in _survey_whispers:
+                from faster_whisper import WhisperModel
+                t0 = time.time()
+                _survey_whispers[model_name] = WhisperModel(
+                    model_name, device="cpu", compute_type="int8",
+                    cpu_threads=_whisper_threads(), download_root=str(WHISPER_DIR))
+                print(f"[survey] Whisper {model_name} loaded in {time.time() - t0:.1f}s", flush=True)
+            model = _survey_whispers[model_name]
+    segs, _ = model.transcribe(io.BytesIO(wav_bytes), beam_size=5)
+    text = _survey_spell_numbers(" ".join(sg.text for sg in segs).lower())
+    return re.findall(r"[a-z']+", text)
 
 
 def _survey_hear(speaker_id: int, text: str, model_name: str) -> list[str]:
@@ -4610,9 +4670,10 @@ def pron_survey_start(request: Request, payload: dict = Body(default={})):
                         (SURVEY_DIR / words_from / "config.json").read_text(encoding="utf-8"))["words"]]
                 except (OSError, ValueError, KeyError):
                     raise HTTPException(400, f"no survey named '{words_from}' to copy the word list from")
+            elif payload.get("words_file"):
+                words = _survey_clean_words(_survey_word_file(str(payload["words_file"])))
             elif own:
-                words = [(w, 0) for w in dict.fromkeys(str(x).strip().lower() for x in own)
-                         if w.isascii() and w.isalpha()]
+                words = _survey_clean_words(own)
             else:
                 words = _survey_pick_words(count, min_rank, max_rank)
             if not words:
@@ -4697,6 +4758,7 @@ async function svStart(){
               batch:+$('svbatch').value||4,fix:$('svfix').checked};
   if($('svvoices').value.trim()) body.voices=$('svvoices').value;
   if($('svfrom').value.trim()) body.words_from=$('svfrom').value.trim();
+  if($('svfile').value.trim()) body.words_file=$('svfile').value.trim();
   const r=await adminFetch('/pron_survey/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json();
   $('svstat').textContent=r.ok?((j.resumed?'resumed "':'started "')+j.started+'": '+j.words+' words x '+j.voices+' voices, groups of '+j.batch+', find fixes '+(j.fix?'on':'off')):('error: '+(j.detail||r.status));
