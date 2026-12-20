@@ -3062,6 +3062,8 @@ button.stop{{background:#fbe9e9;border:1px solid #d99}} button.small{{flex:0 0 a
 <div class=box id=svbox><div class=row><strong style="flex:1">Pronunciation survey</strong>
 <input id=svname value=pilot title="Survey name. An existing name resumes that survey." style="width:7em;flex:0 0 auto;font-size:14px;padding:4px">
 <input id=svcount type=number value=200 min=1 title="How many words to test (new surveys only)" style="width:6em;flex:0 0 auto;font-size:14px;padding:4px">
+</div><div class=row><input id=svvoices placeholder="voices: all, or e.g. Twilight, Rarity, Rainbow" title="Which voices to test (new surveys only): names or ids, separated by commas. Empty = all voices." style="flex:2;font-size:14px;padding:4px">
+<input id=svfrom placeholder="same words as (survey name)" title="New surveys only: copy the exact word list of an earlier survey, so the results can be compared word for word. Empty = pick a fresh list." style="flex:1;font-size:14px;padding:4px">
 <label style="font-weight:400;font-size:13px;flex:0 0 auto" title="Words tested together in one generation. Smaller = fewer false alarms, more generations.">group <input id=svbatch type=number value=4 min=1 max=12 style="width:3.5em;font-size:14px;padding:4px"></label>
 <label style="font-weight:400;font-size:13px;flex:0 0 auto" title="Also search for a respelling that fixes each failed word. Much slower: up to 12 extra generations per failure. Off = only find out which words fail."><input id=svfix type=checkbox style="width:auto;margin:0 4px"> find fixes</label>
 <button class=small onclick=svStart() title="Tests words in every voice with Whisper and looks for respellings that fix the failures. Takes hours; progress is saved, so it can be stopped and resumed.">Start / resume</button>
@@ -4532,6 +4534,20 @@ def _survey_summary(name: str) -> Optional[dict]:
     }
 
 
+def _survey_voice_id(v) -> int:
+    """A voice given as an id (3, "3") or a name ("Big Mac", any letter case)."""
+    text = str(v).strip()
+    if text.lstrip("-").isdigit():
+        sid = int(text)
+        if sid not in SPEAKER_IDS:
+            raise HTTPException(400, f"unknown speaker id {sid}")
+        return sid
+    for sp in SPEAKERS:
+        if sp["name"].strip().lower() == text.lower():
+            return sp["id"]
+    raise HTTPException(400, f"unknown voice '{text}'; use the names shown in the voice list, or ids")
+
+
 @app.get("/pron_survey")
 def pron_survey_status(name: Optional[str] = None):
     st = dict(_survey_status)
@@ -4578,14 +4594,23 @@ def pron_survey_start(request: Request, payload: dict = Body(default={})):
                 min_rank = max(1, int(payload.get("min_rank", 1500)))
                 max_rank = max(min_rank + 1, min(300000, int(payload.get("max_rank", 25000))))
                 batch = max(1, min(12, int(payload.get("batch", 4))))
-                voices = [int(v) for v in (payload.get("voices") or sorted(SPEAKER_IDS))]
             except (TypeError, ValueError):
-                raise HTTPException(400, "count, min_rank, max_rank, batch and voices must be numbers")
-            bad = [v for v in voices if v not in SPEAKER_IDS]
-            if bad:
-                raise HTTPException(400, f"unknown speaker ids: {bad}")
+                raise HTTPException(400, "count, min_rank, max_rank and batch must be numbers")
+            # voices: a list or a comma-separated string of names and/or ids; empty = all
+            raw_voices = payload.get("voices") or []
+            if isinstance(raw_voices, str):
+                raw_voices = [v for v in (x.strip() for x in raw_voices.split(",")) if v]
+            voices = list(dict.fromkeys(_survey_voice_id(v) for v in raw_voices)) or sorted(SPEAKER_IDS)
             own = payload.get("words")
-            if own:
+            words_from = _slug(str(payload.get("words_from") or ""), 40) if payload.get("words_from") else ""
+            if words_from:
+                # the exact word list of an earlier survey, so the two can be compared word for word
+                try:
+                    words = [tuple(w) for w in json.loads(
+                        (SURVEY_DIR / words_from / "config.json").read_text(encoding="utf-8"))["words"]]
+                except (OSError, ValueError, KeyError):
+                    raise HTTPException(400, f"no survey named '{words_from}' to copy the word list from")
+            elif own:
                 words = [(w, 0) for w in dict.fromkeys(str(x).strip().lower() for x in own)
                          if w.isascii() and w.isalpha()]
             else:
@@ -4670,6 +4695,8 @@ async function svPoll(){
 async function svStart(){
   const body={name:$('svname').value.trim()||'pilot',count:+$('svcount').value||200,
               batch:+$('svbatch').value||4,fix:$('svfix').checked};
+  if($('svvoices').value.trim()) body.voices=$('svvoices').value;
+  if($('svfrom').value.trim()) body.words_from=$('svfrom').value.trim();
   const r=await adminFetch('/pron_survey/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   const j=await r.json();
   $('svstat').textContent=r.ok?((j.resumed?'resumed "':'started "')+j.started+'": '+j.words+' words x '+j.voices+' voices, groups of '+j.batch+', find fixes '+(j.fix?'on':'off')):('error: '+(j.detail||r.status));
